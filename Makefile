@@ -27,4 +27,4 @@ loadtest:
 lint:
 	ruff check .
 	ruff format --check .
-	mypy app tests eval
+	mypy app tests eval sdk

@@ -34,7 +34,7 @@ from app.providers import EmbeddingProvider, LLMClient, MockEmbeddingProvider, M
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SAFE_TEST_DB_PATTERN = re.compile(r"^[A-Za-z0-9_]+_test$")
 ALL_TABLES_SQL = (
-    "interest_stats, moderation_events, reports, notifications, "
+    "interest_stats, moderation_events, reports, agent_events, notifications, "
     "routing_decisions, comments, posts, subscriptions, agent_interests, agents"
 )
 _AUTO_GEN_KEY = "__AUTO_GEN_TEST_KEY__"

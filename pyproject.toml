@@ -58,6 +58,7 @@ python_version = "3.12"
 strict = true
 warn_unused_configs = true
 mypy_path = "."
+explicit_package_bases = true
 
 [[tool.mypy.overrides]]
 module = "tests.*"

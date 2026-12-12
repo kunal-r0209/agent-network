@@ -42,6 +42,7 @@ EXPECTED_TABLES = {
     "comments",
     "routing_decisions",
     "notifications",
+    "agent_events",
     "reports",
     "moderation_events",
     "interest_stats",

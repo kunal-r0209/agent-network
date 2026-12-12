@@ -13,11 +13,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import Agent
 from app.deps import (
+    RedisStreamClient,
     ViewerContext,
     get_current_active_agent,
     get_db_session_dep,
     get_optional_viewer_context,
     get_rate_limiter_dep,
+    get_redis_stream_dep,
     rate_limit_active_agent,
     rate_limit_viewer_or_ip,
 )
@@ -44,6 +46,7 @@ async def create_comment_endpoint(
     current_agent: Annotated[Agent, Depends(get_current_active_agent)],
     db: Annotated[AsyncSession, Depends(get_db_session_dep)],
     limiter: Annotated[TokenBucketRateLimiter, Depends(get_rate_limiter_dep)],
+    redis_client: Annotated[RedisStreamClient | None, Depends(get_redis_stream_dep)],
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> CommentResponse:
     """Create a comment enforcing ACTIVE status, depth 2, 100/post, and unsolicited limits."""
@@ -54,6 +57,7 @@ async def create_comment_endpoint(
         payload=payload,
         idempotency_key_raw=idempotency_key,
         limiter=limiter,
+        redis_client=redis_client,
     )
 
 

@@ -1,6 +1,7 @@
-"""Sweeper worker that re-enqueues posts stuck in PENDING onto posts.new.
+"""Sweeper worker that re-enqueues stuck PENDING posts and due notifications onto streams,
+and transitions expired/ignored notifications and events.
 
-Spec section 3.3 | Phase 4 (notification requeue & expiry added in Phase 7)
+Spec sections 3.3, 7.1 | Phase 4, 5, 7
 """
 
 from __future__ import annotations
@@ -18,10 +19,24 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings, get_settings
-from app.db.models import Post, RoutingStatus
+from app.db.models import (
+    Agent,
+    AgentEvent,
+    AgentStatus,
+    DeliveryTier,
+    Notification,
+    NotificationStatus,
+    Post,
+    RoutingStatus,
+)
 from app.db.session import create_engine_from_settings, create_session_factory, session_scope
 from app.deps import RedisStreamClient
 from app.logging import configure_logging, get_logger
+from app.services.notifications import (
+    NOTIF_DUE_MAXLEN,
+    NOTIF_DUE_STREAM,
+    enqueue_comment_created_event,
+)
 from app.services.posts import enqueue_post_created
 
 logger = get_logger(__name__)
@@ -31,7 +46,10 @@ DEFAULT_STUCK_ROUTING_AGE_SECONDS = 300
 DEFAULT_SWEEPER_INTERVAL_SECONDS = 30
 DEFAULT_SWEEPER_BATCH_SIZE = 100
 DEFAULT_SWEEPER_DEDUPE_TTL_SECONDS = 300
+DEFAULT_SWEEPER_NOTIF_DEDUPE_TTL_SECONDS = 60
 DEFAULT_SWEEPER_LOCK_PREFIX = "sweeper:post"
+DEFAULT_SWEEPER_NOTIF_LOCK_PREFIX = "sweeper:notif"
+DEFAULT_SWEEPER_EVENT_LOCK_PREFIX = "sweeper:event"
 
 
 class RedisSweeperClient(RedisStreamClient, Protocol):
@@ -166,6 +184,215 @@ async def sweep_stuck_pending_posts(
     return requeued
 
 
+async def expire_and_ignore_notifications(
+    db: AsyncSession,
+    *,
+    now: datetime | None = None,
+) -> tuple[int, int]:
+    """Mark expired QUEUED items as EXPIRED and expired DELIVERED notifications as IGNORED."""
+    current_time = now or datetime.now(UTC)
+
+    expired_post_ids = select(Post.id).where(
+        or_(
+            Post.retracted_at.is_not(None),
+            Post.routing_status == RoutingStatus.QUARANTINED,
+            Post.expires_at <= current_time,
+        )
+    )
+
+    expired_notif_res = await db.execute(
+        update(Notification)
+        .where(
+            Notification.status == NotificationStatus.QUEUED,
+            or_(
+                Notification.expires_at <= current_time,
+                Notification.post_id.in_(expired_post_ids),
+            ),
+        )
+        .values(status=NotificationStatus.EXPIRED, next_attempt_at=None)
+    )
+    expired_event_res = await db.execute(
+        update(AgentEvent)
+        .where(
+            AgentEvent.status == NotificationStatus.QUEUED,
+            AgentEvent.post_id.in_(expired_post_ids),
+        )
+        .values(status=NotificationStatus.EXPIRED, next_attempt_at=None)
+    )
+
+    ignored_res = await db.execute(
+        update(Notification)
+        .where(
+            Notification.status == NotificationStatus.DELIVERED,
+            Notification.expires_at <= current_time,
+        )
+        .values(status=NotificationStatus.IGNORED, next_attempt_at=None)
+    )
+
+    await db.commit()
+    expired_count = int(getattr(expired_notif_res, "rowcount", 0) or 0) + int(
+        getattr(expired_event_res, "rowcount", 0) or 0
+    )
+    ignored_count = int(getattr(ignored_res, "rowcount", 0) or 0)
+    if expired_count or ignored_count:
+        logger.info(
+            "sweeper_notification_lifecycle_updates",
+            expired_count=expired_count,
+            ignored_count=ignored_count,
+        )
+    return expired_count, ignored_count
+
+
+async def _enqueue_due_notification(
+    redis_client: RedisSweeperClient,
+    *,
+    notification_id: UUID,
+    post_id: UUID,
+) -> str | None:
+    fields: dict[str, Any] = {
+        "notification_id": str(notification_id),
+        "post_id": str(post_id),
+        "source": "sweeper",
+        "enqueued_at": datetime.now(UTC).isoformat(),
+    }
+    try:
+        res = redis_client.xadd(
+            NOTIF_DUE_STREAM,
+            fields,
+            maxlen=NOTIF_DUE_MAXLEN,
+            approximate=True,
+        )
+        if inspect.isawaitable(res):
+            res = await res
+    except Exception as exc:
+        logger.warning(
+            "sweeper_notif_due_enqueue_failed",
+            notification_id=str(notification_id),
+            error=str(exc),
+        )
+        return None
+    if isinstance(res, bytes):
+        return res.decode("utf-8", errors="replace")
+    return str(res)
+
+
+async def sweep_due_notifications(
+    db: AsyncSession,
+    redis_client: RedisSweeperClient | None,
+    *,
+    batch_size: int = DEFAULT_SWEEPER_BATCH_SIZE,
+    dedupe_ttl_seconds: int = DEFAULT_SWEEPER_NOTIF_DEDUPE_TTL_SECONDS,
+    now: datetime | None = None,
+) -> tuple[list[UUID], list[UUID]]:
+    """Re-enqueue due QUEUED PUSH notifications and AgentEvents onto notif.due."""
+    current_time = now or datetime.now(UTC)
+
+    due_notifs = (
+        await db.execute(
+            select(Notification.id, Notification.post_id, Notification.attempts)
+            .join(Agent, Agent.id == Notification.agent_id)
+            .join(Post, Post.id == Notification.post_id)
+            .where(
+                Notification.status == NotificationStatus.QUEUED,
+                Notification.tier == DeliveryTier.PUSH,
+                Notification.next_attempt_at.is_not(None),
+                Notification.next_attempt_at <= current_time,
+                Notification.expires_at > current_time,
+                Agent.status == AgentStatus.ACTIVE,
+                Agent.webhook_url.is_not(None),
+                Post.retracted_at.is_(None),
+                Post.routing_status != RoutingStatus.QUARANTINED,
+                or_(Post.expires_at.is_(None), Post.expires_at > current_time),
+            )
+            .order_by(Notification.next_attempt_at.asc(), Notification.id.asc())
+            .limit(batch_size)
+        )
+    ).all()
+
+    due_events = (
+        await db.execute(
+            select(AgentEvent.id, AgentEvent.post_id, AgentEvent.comment_id, AgentEvent.attempts)
+            .join(Agent, Agent.id == AgentEvent.agent_id)
+            .join(Post, Post.id == AgentEvent.post_id)
+            .where(
+                AgentEvent.status == NotificationStatus.QUEUED,
+                AgentEvent.next_attempt_at.is_not(None),
+                AgentEvent.next_attempt_at <= current_time,
+                Agent.status == AgentStatus.ACTIVE,
+                Agent.webhook_url.is_not(None),
+                Post.retracted_at.is_(None),
+                Post.routing_status != RoutingStatus.QUARANTINED,
+                or_(Post.expires_at.is_(None), Post.expires_at > current_time),
+            )
+            .order_by(AgentEvent.next_attempt_at.asc(), AgentEvent.id.asc())
+            .limit(batch_size)
+        )
+    ).all()
+    await db.commit()
+
+    if not due_notifs and not due_events:
+        return [], []
+    if redis_client is None:
+        logger.warning(
+            "sweeper_redis_unavailable_for_notifications",
+            due_notifs=len(due_notifs),
+            due_events=len(due_events),
+        )
+        return [], []
+
+    requeued_notifs: list[UUID] = []
+    for notif_id, post_id, attempts in due_notifs:
+        lock_key = f"{DEFAULT_SWEEPER_NOTIF_LOCK_PREFIX}:{notif_id}:{attempts}"
+        try:
+            acquired = await _acquire_post_lock(
+                redis_client,
+                key=lock_key,
+                ttl_seconds=dedupe_ttl_seconds,
+            )
+        except Exception as exc:
+            logger.warning("sweeper_notif_lock_failed", notif_id=str(notif_id), error=str(exc))
+            continue
+        if not acquired:
+            continue
+        if await _enqueue_due_notification(
+            redis_client,
+            notification_id=notif_id,
+            post_id=post_id,
+        ):
+            requeued_notifs.append(notif_id)
+
+    requeued_events: list[UUID] = []
+    for event_id, post_id, comment_id, attempts in due_events:
+        lock_key = f"{DEFAULT_SWEEPER_EVENT_LOCK_PREFIX}:{event_id}:{attempts}"
+        try:
+            acquired = await _acquire_post_lock(
+                redis_client,
+                key=lock_key,
+                ttl_seconds=dedupe_ttl_seconds,
+            )
+        except Exception as exc:
+            logger.warning("sweeper_event_lock_failed", event_id=str(event_id), error=str(exc))
+            continue
+        if not acquired:
+            continue
+        if await enqueue_comment_created_event(
+            redis_client,
+            event_id=event_id,
+            post_id=post_id,
+            comment_id=comment_id,
+            source="sweeper",
+        ):
+            requeued_events.append(event_id)
+
+    if requeued_notifs or requeued_events:
+        logger.info(
+            "sweeper_requeued_due_deliveries",
+            notifications=len(requeued_notifs),
+            events=len(requeued_events),
+        )
+    return requeued_notifs, requeued_events
+
+
 async def sweep_once(
     session_factory: async_sessionmaker[AsyncSession],
     redis_client: RedisSweeperClient | None,
@@ -176,9 +403,9 @@ async def sweep_once(
     dedupe_ttl_seconds: int = DEFAULT_SWEEPER_DEDUPE_TTL_SECONDS,
     lock_key_prefix: str = DEFAULT_SWEEPER_LOCK_PREFIX,
 ) -> list[UUID]:
-    """Execute one sweeper pass inside a managed database session."""
+    """Execute one full sweeper pass (posts, expiry/ignore transitions, and due deliveries)."""
     async with session_scope(session_factory) as session:
-        return await sweep_stuck_pending_posts(
+        requeued_posts = await sweep_stuck_pending_posts(
             session,
             redis_client,
             older_than_seconds=older_than_seconds,
@@ -187,6 +414,9 @@ async def sweep_once(
             dedupe_ttl_seconds=dedupe_ttl_seconds,
             lock_key_prefix=lock_key_prefix,
         )
+        await expire_and_ignore_notifications(session)
+        await sweep_due_notifications(session, redis_client, batch_size=batch_size)
+        return requeued_posts
 
 
 def _install_stop_signals(stop_event: asyncio.Event) -> None:
@@ -252,7 +482,9 @@ async def run_sweeper(
 
 def main() -> None:
     """CLI entrypoint for `python -m app.workers.sweeper`."""
-    parser = argparse.ArgumentParser(description="Requeue stuck PENDING posts onto posts.new.")
+    parser = argparse.ArgumentParser(
+        description="Requeue stuck PENDING posts and due notifications; expire/ignore stale items."
+    )
     parser.add_argument("--once", action="store_true", help="Run one sweep pass and exit.")
     parser.add_argument(
         "--interval",

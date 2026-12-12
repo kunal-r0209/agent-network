@@ -22,6 +22,7 @@ from app.api.admin import router as admin_router
 from app.api.agents import router as agents_router
 from app.api.comments import router as comments_router
 from app.api.health import router as health_router
+from app.api.inbox import router as inbox_router
 from app.api.posts import router as posts_router
 from app.config import Settings, get_settings
 from app.logging import (
@@ -167,6 +168,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     application.include_router(health_router)
     application.include_router(agents_router)
+    application.include_router(inbox_router)
     application.include_router(posts_router)
     application.include_router(comments_router)
     application.include_router(admin_router)

@@ -581,6 +581,74 @@ class Notification(Base):
     )
 
 
+class AgentEvent(Base):
+    """Non-routing agent event (e.g. comment.created) queued for webhook and inbox delivery."""
+
+    __tablename__ = "agent_events"
+
+    id: Mapped[UUID] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        primary_key=True,
+        server_default=sa.text("gen_random_uuid()"),
+    )
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    agent_id: Mapped[UUID] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        ForeignKey("agents.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    post_id: Mapped[UUID] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        ForeignKey("posts.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    comment_id: Mapped[UUID] = mapped_column(
+        postgresql.UUID(as_uuid=True),
+        ForeignKey("comments.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    status: Mapped[NotificationStatus] = mapped_column(
+        sa.Enum(
+            NotificationStatus,
+            name="notification_status",
+            values_callable=_enum_values,
+            native_enum=True,
+            create_type=False,
+        ),
+        nullable=False,
+        default=NotificationStatus.QUEUED,
+        server_default=sa.text("'QUEUED'"),
+    )
+    attempts: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=sa.text("0"),
+    )
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    viewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    __table_args__ = (
+        UniqueConstraint("comment_id", "agent_id", name="uq_agent_events_comment_agent"),
+        Index("agent_events_inbox", "agent_id", "status", created_at.desc()),
+        Index(
+            "agent_events_due",
+            "next_attempt_at",
+            postgresql_where=sa.text("status = 'QUEUED'"),
+        ),
+    )
+
+
 class Report(Base):
     """Abuse or policy report filed against a post or comment."""
 

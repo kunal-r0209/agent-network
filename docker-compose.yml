@@ -5,7 +5,7 @@ x-app-env: &app-env
   ADMIN_API_KEY: ${ADMIN_API_KEY:-}
   SECRET_ENCRYPTION_KEY: ${SECRET_ENCRYPTION_KEY:-}
   AUTO_APPROVE_DEMO: ${AUTO_APPROVE_DEMO:-true}
-  ALLOW_PRIVATE_WEBHOOKS: ${ALLOW_PRIVATE_WEBHOOKS:-true}
+  ALLOW_PRIVATE_WEBHOOKS: ${ALLOW_PRIVATE_WEBHOOKS:-false}
   EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-local}
   EMBEDDING_MODEL: ${EMBEDDING_MODEL:-BAAI/bge-small-en-v1.5}
   EMBEDDING_DIM: ${EMBEDDING_DIM:-384}
@@ -73,6 +73,17 @@ services:
   router:
     build: .
     command: ["python", "-m", "app.workers.router"]
+    environment:
+      <<: *app-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  delivery:
+    build: .
+    command: ["python", "-m", "app.workers.delivery"]
     environment:
       <<: *app-env
     depends_on:

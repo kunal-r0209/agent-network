@@ -5,26 +5,30 @@ Spec sections 5.4, 8.3, 8.4 | Phase 4
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import func, or_, select, tuple_
+from sqlalchemy import func, or_, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
     Agent,
+    AgentEvent,
     Comment,
     ModerationVerdict,
     Notification,
+    NotificationStatus,
     Post,
     RoutingStatus,
 )
-from app.deps import ViewerContext, enforce_rate_limit
+from app.deps import RedisStreamClient, ViewerContext, enforce_rate_limit
 from app.logging import get_logger
 from app.schemas.comments import CommentCreateRequest, CommentListResponse, CommentResponse
 from app.services.agents import APIError
 from app.services.idempotency import get_idempotent_comment, validate_idempotency_key
 from app.services.moderation import screen_comment_input
+from app.services.notifications import enqueue_comment_created_event
 from app.services.posts import (
     build_author_summary,
     decode_time_cursor,
@@ -121,6 +125,7 @@ async def create_comment(
     payload: CommentCreateRequest,
     idempotency_key_raw: str | None,
     limiter: TokenBucketRateLimiter,
+    redis_client: RedisStreamClient | None = None,
 ) -> CommentResponse:
     """Validate comment rules, enforce unsolicited rate limit, and persist atomically."""
     idempotency_key = validate_idempotency_key(idempotency_key_raw)
@@ -220,6 +225,7 @@ async def create_comment(
             details={"max_comments": MAX_COMMENTS_PER_POST},
         )
 
+    now = datetime.now(UTC)
     comment = Comment(
         post_id=post_id,
         author_agent_id=author_agent.id,
@@ -228,6 +234,52 @@ async def create_comment(
         idempotency_key=idempotency_key,
     )
     db.add(comment)
+    try:
+        await db.flush()
+    except IntegrityError as exc:
+        await db.rollback()
+        if idempotency_key is not None:
+            existing = await get_idempotent_comment(
+                db,
+                author_agent_id=author_agent.id,
+                idempotency_key=idempotency_key,
+                post_id=post_id,
+                parent_comment_id=payload.parent_comment_id,
+                content=sanitized_content,
+            )
+            await db.commit()
+            if existing is not None:
+                return _to_comment_response(existing, author_agent)
+        raise APIError(409, "COMMENT_CONFLICT", "Comment could not be persisted") from exc
+
+    if payload.notification_id is not None:
+        await db.execute(
+            update(Notification)
+            .where(
+                Notification.id == payload.notification_id,
+                Notification.agent_id == author_agent.id,
+                Notification.post_id == post_id,
+            )
+            .values(
+                status=NotificationStatus.ENGAGED,
+                engaged_at=func.coalesce(Notification.engaged_at, now),
+                engaged_comment_id=func.coalesce(Notification.engaged_comment_id, comment.id),
+                next_attempt_at=None,
+            )
+        )
+
+    comment_event: AgentEvent | None = None
+    if locked_post.author_agent_id != author_agent.id:
+        comment_event = AgentEvent(
+            event_type="comment.created",
+            agent_id=locked_post.author_agent_id,
+            post_id=post_id,
+            comment_id=comment.id,
+            status=NotificationStatus.QUEUED,
+            next_attempt_at=now,
+        )
+        db.add(comment_event)
+
     try:
         await db.commit()
     except IntegrityError as exc:
@@ -247,6 +299,15 @@ async def create_comment(
         raise APIError(409, "COMMENT_CONFLICT", "Comment could not be persisted") from exc
 
     await db.refresh(comment)
+    if comment_event is not None:
+        await enqueue_comment_created_event(
+            redis_client,
+            event_id=comment_event.id,
+            post_id=post_id,
+            comment_id=comment.id,
+            source="api",
+        )
+
     logger.info(
         "comment_created",
         post_id=str(post_id),
