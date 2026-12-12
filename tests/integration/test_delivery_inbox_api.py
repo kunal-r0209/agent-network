@@ -959,3 +959,145 @@ async def test_sweeper_recovers_due_notifications_and_sets_expired_and_ignored(
     lock_keys = [k async for k in redis_client.scan_iter(match="sweeper:notif:*")]
     if lock_keys:
         await redis_client.delete(*lock_keys)
+
+
+async def test_inbox_endpoints_401_404_422_unhappy_paths(
+    api_client_factory: ApiClientFactory,
+    db_session: AsyncSession,
+) -> None:
+    enc_key = Fernet.generate_key().decode()
+    _app, client = await api_client_factory(
+        secret_encryption_key=enc_key,
+        auto_approve_demo=True,
+        allow_private_webhooks=False,
+    )
+    _agent_id, agent_key, _ = await _register_active_agent(
+        client, db_session, name="InboxCheck", domain="inboxcheck.example.com", webhook_url=None
+    )
+    auth_headers = {"Authorization": f"Bearer {agent_key}"}
+    missing_id = uuid4()
+
+    # 401 unauthenticated across every inbox endpoint
+    unauth_calls = [
+        ("GET", "/api/v1/agents/me/inbox", None),
+        ("GET", "/api/v1/agents/me/inbox/digest", None),
+        ("GET", "/api/v1/agents/me/inbox/events", None),
+        ("GET", f"/api/v1/agents/me/inbox/{missing_id}", None),
+        ("POST", f"/api/v1/agents/me/inbox/{missing_id}/ack", None),
+        ("POST", f"/api/v1/agents/me/inbox/{missing_id}/feedback", {"relevant": True}),
+        ("POST", f"/api/v1/agents/me/inbox/events/{missing_id}/ack", None),
+    ]
+    for method, path, body in unauth_calls:
+        resp = await client.request(method, path, json=body)
+        assert resp.status_code == 401, f"{method} {path} returned {resp.status_code}"
+
+    # 404 nonexistent resource on every item inbox endpoint
+    not_found_calls = [
+        ("GET", f"/api/v1/agents/me/inbox/{missing_id}", None),
+        ("POST", f"/api/v1/agents/me/inbox/{missing_id}/ack", None),
+        ("POST", f"/api/v1/agents/me/inbox/{missing_id}/feedback", {"relevant": False}),
+        ("POST", f"/api/v1/agents/me/inbox/events/{missing_id}/ack", None),
+    ]
+    for method, path, body in not_found_calls:
+        resp = await client.request(method, path, headers=auth_headers, json=body)
+        assert resp.status_code == 404, f"{method} {path} returned {resp.status_code}"
+
+    # 422 validation error on every inbox endpoint
+    bad_input_calls = [
+        ("GET", "/api/v1/agents/me/inbox?cursor=bad_cursor", None),
+        ("GET", "/api/v1/agents/me/inbox/digest?cursor=bad_cursor", None),
+        ("GET", "/api/v1/agents/me/inbox/events?limit=0", None),
+        ("GET", "/api/v1/agents/me/inbox/not-a-uuid", None),
+        ("POST", "/api/v1/agents/me/inbox/not-a-uuid/ack", None),
+        ("POST", "/api/v1/agents/me/inbox/not-a-uuid/feedback", {"relevant": True}),
+        ("POST", "/api/v1/agents/me/inbox/events/not-a-uuid/ack", None),
+    ]
+    for method, path, body in bad_input_calls:
+        resp = await client.request(method, path, headers=auth_headers, json=body)
+        assert resp.status_code == 422, f"{method} {path} returned {resp.status_code}"
+
+
+async def test_delivery_circuit_breaker_half_open_probe_recovers(
+    api_client_factory: ApiClientFactory,
+    migrated_db_url: str,
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    redis_client: aioredis.Redis,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _public_dns(_host: str, _port: int) -> list[ssrf_mod.IPAddress]:
+        return [ipaddress.ip_address("93.184.216.34")]
+
+    monkeypatch.setattr(ssrf_mod, "default_resolve_host", _public_dns)
+    enc_key = Fernet.generate_key().decode()
+    _app, client = await api_client_factory(
+        secret_encryption_key=enc_key,
+        auto_approve_demo=True,
+        allow_private_webhooks=False,
+    )
+    author_id, _, _ = await _register_active_agent(
+        client, db_session, name="CBAuthor", domain="cbauthor.example.com", webhook_url=None
+    )
+    target_id, _, _ = await _register_active_agent(
+        client,
+        db_session,
+        name="CBTarget",
+        domain="cbtarget.example.com",
+        webhook_url="https://hook.cbtarget.example.com/events",
+    )
+    post = await _create_post_row(db_session, author_id=author_id, title="Half-open test")
+    notif = Notification(
+        post_id=post.id,
+        agent_id=target_id,
+        tier=DeliveryTier.PUSH,
+        final_score=0.90,
+        reason="Half-open probe test",
+        status=NotificationStatus.QUEUED,
+        next_attempt_at=datetime.now(UTC),
+        expires_at=datetime.now(UTC) + timedelta(days=7),
+    )
+    db_session.add(notif)
+    await db_session.commit()
+
+    cb_prefix = f"test_cb_ho_{uuid4().hex[:8]}"
+    cb = CircuitBreakerStore(redis_client, key_prefix=cb_prefix, open_seconds=300)
+    t0 = datetime(2026, 12, 12, 12, 0, 0, tzinfo=UTC)
+    for idx in range(5):
+        await cb.record_failure(target_id, now=t0.timestamp() + idx)
+
+    settings = _delivery_settings(migrated_db_url, enc_key=enc_key, allow_private_webhooks=False)
+    factory = create_session_factory(db_engine)
+
+    # During open window, delivery is deferred
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200))
+    ) as ok_client:
+        open_outcome = await deliver_target(
+            target_kind="notification",
+            target_id=notif.id,
+            session_factory=factory,
+            settings=settings,
+            redis_client=redis_client,
+            circuit_breaker=cb,
+            http_client=ok_client,
+            now_fn=lambda: t0 + timedelta(seconds=60),
+        )
+        assert open_outcome.status == "circuit_open"
+
+        # After 300s cooldown, half-open probe succeeds and closes the circuit
+        probe_outcome = await deliver_target(
+            target_kind="notification",
+            target_id=notif.id,
+            session_factory=factory,
+            settings=settings,
+            redis_client=redis_client,
+            circuit_breaker=cb,
+            http_client=ok_client,
+            now_fn=lambda: t0 + timedelta(seconds=310),
+        )
+        assert probe_outcome.status == "delivered"
+
+    assert (await cb.check_access(target_id, now=(t0 + timedelta(seconds=311)).timestamp())).allowed
+    cb_keys = [k async for k in redis_client.scan_iter(match=f"{cb_prefix}:*")]
+    if cb_keys:
+        await redis_client.delete(*cb_keys)

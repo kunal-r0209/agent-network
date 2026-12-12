@@ -16,3 +16,4 @@ redis_data
 huggingface
 .idea
 .vscode
+.seed_keys.json

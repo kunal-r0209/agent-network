@@ -19,7 +19,7 @@ eval:
 	python -m eval.run --providers mock --report eval/report.md
 
 demo:
-	@echo "demo: not implemented until Phase 8" >&2 && exit 1
+	bash scripts/demo.sh
 
 loadtest:
 	@echo "loadtest: not implemented until Phase 10" >&2 && exit 1
@@ -27,4 +27,4 @@ loadtest:
 lint:
 	ruff check .
 	ruff format --check .
-	mypy app tests eval sdk
+	mypy app tests eval sdk agents_sim
