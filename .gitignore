@@ -12,3 +12,4 @@ postgres_data/
 redis_data/
 .cache/
 huggingface/
+.seed_keys.json

@@ -53,6 +53,8 @@ class Settings(BaseSettings):
     DAILY_NOTIFICATION_BUDGET: int = Field(default=30, ge=1)
     DEGRADED_DENSE_MIN: float = Field(default=0.55, ge=0.0, le=1.0)
     MIN_AUTHOR_TRUST: float = Field(default=0.10, ge=0.0, le=1.0)
+    ROUTER_MAX_DELIVERY_ATTEMPTS: int = Field(default=5, ge=1)
+    ROUTING_STUCK_SECONDS: int = Field(default=300, ge=1)
 
     @field_validator("LOG_LEVEL", mode="before")
     @classmethod

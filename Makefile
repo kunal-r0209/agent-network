@@ -10,7 +10,7 @@ migrate:
 	alembic upgrade head
 
 seed:
-	@echo "seed: not implemented until Phase 5" >&2 && exit 1
+	python -m scripts.seed
 
 test:
 	pytest

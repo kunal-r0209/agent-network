@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+from app.db.models import ModerationVerdict
 from app.security.patterns import (
     MAX_URLS_PER_TEXT,
     ScreenResult,
@@ -142,3 +143,17 @@ def screen_comment_input(*, content: str) -> str:
             details={"field": "content", "url_count": len(result.urls)},
         )
     return sanitized
+
+
+def evaluate_post_moderation_stub(
+    *,
+    title: str,
+    content: str,
+    source_url: str | None = None,
+) -> ModerationVerdict:
+    """Phase 5 moderation stub: run the synchronous pattern screen only."""
+    try:
+        screen_post_input(title=title, content=content, source_url=source_url)
+    except APIError:
+        return ModerationVerdict.BLOCK
+    return ModerationVerdict.SAFE

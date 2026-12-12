@@ -26,6 +26,8 @@ x-app-env: &app-env
   DAILY_NOTIFICATION_BUDGET: ${DAILY_NOTIFICATION_BUDGET:-30}
   DEGRADED_DENSE_MIN: ${DEGRADED_DENSE_MIN:-0.55}
   MIN_AUTHOR_TRUST: ${MIN_AUTHOR_TRUST:-0.10}
+  ROUTER_MAX_DELIVERY_ATTEMPTS: ${ROUTER_MAX_DELIVERY_ATTEMPTS:-5}
+  ROUTING_STUCK_SECONDS: ${ROUTING_STUCK_SECONDS:-300}
 
 services:
   postgres:
@@ -60,6 +62,17 @@ services:
     build: .
     ports:
       - "8000:8000"
+    environment:
+      <<: *app-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  router:
+    build: .
+    command: ["python", "-m", "app.workers.router"]
     environment:
       <<: *app-env
     depends_on:

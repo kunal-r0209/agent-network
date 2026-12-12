@@ -364,6 +364,10 @@ class Post(Base):
         server_default=func.now(),
     )
     routed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    routing_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
     retracted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (

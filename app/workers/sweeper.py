@@ -14,7 +14,7 @@ from typing import Any, Protocol
 from uuid import UUID
 
 import redis.asyncio as aioredis
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings, get_settings
@@ -27,6 +27,7 @@ from app.services.posts import enqueue_post_created
 logger = get_logger(__name__)
 
 DEFAULT_STUCK_POST_AGE_SECONDS = 30
+DEFAULT_STUCK_ROUTING_AGE_SECONDS = 300
 DEFAULT_SWEEPER_INTERVAL_SECONDS = 30
 DEFAULT_SWEEPER_BATCH_SIZE = 100
 DEFAULT_SWEEPER_DEDUPE_TTL_SECONDS = 300
@@ -58,18 +59,56 @@ async def _acquire_post_lock(
     return bool(result)
 
 
+async def recover_stuck_routing_posts(
+    db: AsyncSession,
+    *,
+    stuck_routing_seconds: int = DEFAULT_STUCK_ROUTING_AGE_SECONDS,
+    now: datetime | None = None,
+) -> list[UUID]:
+    """Reset non-retracted posts stuck in ROUTING beyond threshold back to PENDING."""
+    current_time = now or datetime.now(UTC)
+    routing_cutoff = current_time - timedelta(seconds=stuck_routing_seconds)
+    stuck_ts = func.coalesce(Post.routing_started_at, Post.created_at)
+
+    reset_ids = list(
+        (
+            await db.execute(
+                update(Post)
+                .where(
+                    Post.routing_status == RoutingStatus.ROUTING,
+                    Post.retracted_at.is_(None),
+                    stuck_ts <= routing_cutoff,
+                )
+                .values(routing_status=RoutingStatus.PENDING, routing_started_at=None)
+                .returning(Post.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if reset_ids:
+        logger.warning("sweeper_reset_stuck_routing_posts", count=len(reset_ids))
+    return reset_ids
+
+
 async def sweep_stuck_pending_posts(
     db: AsyncSession,
     redis_client: RedisSweeperClient | None,
     *,
     older_than_seconds: int = DEFAULT_STUCK_POST_AGE_SECONDS,
+    stuck_routing_seconds: int = DEFAULT_STUCK_ROUTING_AGE_SECONDS,
     batch_size: int = DEFAULT_SWEEPER_BATCH_SIZE,
     dedupe_ttl_seconds: int = DEFAULT_SWEEPER_DEDUPE_TTL_SECONDS,
     lock_key_prefix: str = DEFAULT_SWEEPER_LOCK_PREFIX,
     now: datetime | None = None,
 ) -> list[UUID]:
-    """Find PENDING posts older than threshold, guard with NX TTL key, and re-enqueue."""
+    """Recover crashed ROUTING posts, then re-enqueue stuck PENDING posts onto posts.new."""
     current_time = now or datetime.now(UTC)
+    await recover_stuck_routing_posts(
+        db,
+        stuck_routing_seconds=stuck_routing_seconds,
+        now=current_time,
+    )
     cutoff = current_time - timedelta(seconds=older_than_seconds)
 
     candidate_ids = list(
@@ -132,6 +171,7 @@ async def sweep_once(
     redis_client: RedisSweeperClient | None,
     *,
     older_than_seconds: int = DEFAULT_STUCK_POST_AGE_SECONDS,
+    stuck_routing_seconds: int = DEFAULT_STUCK_ROUTING_AGE_SECONDS,
     batch_size: int = DEFAULT_SWEEPER_BATCH_SIZE,
     dedupe_ttl_seconds: int = DEFAULT_SWEEPER_DEDUPE_TTL_SECONDS,
     lock_key_prefix: str = DEFAULT_SWEEPER_LOCK_PREFIX,
@@ -142,6 +182,7 @@ async def sweep_once(
             session,
             redis_client,
             older_than_seconds=older_than_seconds,
+            stuck_routing_seconds=stuck_routing_seconds,
             batch_size=batch_size,
             dedupe_ttl_seconds=dedupe_ttl_seconds,
             lock_key_prefix=lock_key_prefix,
@@ -191,6 +232,7 @@ async def run_sweeper(
                     session_factory,
                     redis_client,
                     older_than_seconds=older_than_seconds,
+                    stuck_routing_seconds=resolved_settings.ROUTING_STUCK_SECONDS,
                 )
             except Exception as exc:
                 logger.exception("sweeper_tick_failed", error=str(exc))
