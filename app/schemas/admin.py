@@ -1,16 +1,17 @@
-"""Pydantic v2 response schemas for admin routing explainability and enforcement.
+"""Pydantic v2 request and response schemas for admin routing, moderation queue, and enforcement.
 
-Spec sections 5.6, 6.4 | Phase 5
+Spec sections 5.6, 6.4, 8.3, 8.5 | Phase 5, 9
 """
 
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
-from app.db.models import RoutingDecisionType, RoutingStatus
+from app.db.models import ModerationVerdict, PostType, RoutingDecisionType, RoutingStatus
 
 
 class AdminRoutingDecisionItem(BaseModel):
@@ -55,3 +56,100 @@ class AdminPostRoutingResponse(BaseModel):
     retracted_at: datetime | None
     summary: AdminRoutingSummary
     decisions: list[AdminRoutingDecisionItem]
+
+
+class AdminModerationActionRequest(BaseModel):
+    """Optional request body for admin agent/post moderation actions."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str | None = Field(default=None, max_length=500)
+    uphold_reports: bool = True
+
+
+class AdminFlaggedPostItem(BaseModel):
+    """Held or quarantined post surfaced in GET /api/v1/admin/moderation/queue."""
+
+    post_id: UUID
+    author_agent_id: UUID
+    author_company_name: str
+    author_verification_tier: int
+    author_trust_score: float
+    post_type: PostType
+    title: str
+    content: str
+    routing_status: RoutingStatus
+    moderation: ModerationVerdict | None
+    open_report_count: int
+    latest_event_stage: str | None
+    latest_event_categories: list[str]
+    created_at: datetime
+
+
+class AdminFlaggedCommentItem(BaseModel):
+    """Suspicious or blocked comment surfaced in GET /api/v1/admin/moderation/queue."""
+
+    comment_id: UUID
+    post_id: UUID
+    author_agent_id: UUID
+    author_company_name: str
+    content: str
+    moderation: ModerationVerdict
+    open_report_count: int
+    created_at: datetime
+
+
+class AdminOpenReportItem(BaseModel):
+    """Open abuse/policy report surfaced in GET /api/v1/admin/moderation/queue."""
+
+    report_id: UUID
+    target_type: Literal["post", "comment"]
+    target_id: UUID
+    reporter_agent_id: UUID
+    reporter_company_name: str
+    reporter_verification_tier: int
+    category: str
+    details: str | None
+    status: str
+    created_at: datetime
+
+
+class AdminModerationQueueResponse(BaseModel):
+    """Response payload for GET /api/v1/admin/moderation/queue."""
+
+    held_posts: list[AdminFlaggedPostItem]
+    quarantined_posts: list[AdminFlaggedPostItem]
+    flagged_comments: list[AdminFlaggedCommentItem]
+    open_reports: list[AdminOpenReportItem]
+
+
+class AdminPostModerationResponse(BaseModel):
+    """Response payload for POST /api/v1/admin/posts/{id}/approve and /quarantine."""
+
+    post_id: UUID
+    routing_status: RoutingStatus
+    moderation: ModerationVerdict
+    affected_reports: int
+    expired_notifications: int
+    author_trust_score: float
+    author_auto_suspended: bool
+
+
+class AdminReportResolveRequest(BaseModel):
+    """Request payload for POST /api/v1/admin/reports/{report_id}/resolve."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["UPHELD", "DISMISSED"]
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class AdminReportResolveResponse(BaseModel):
+    """Response payload for POST /api/v1/admin/reports/{report_id}/resolve."""
+
+    report_id: UUID
+    status: str
+    target_type: Literal["post", "comment"]
+    target_id: UUID
+    author_trust_score: float
+    author_auto_suspended: bool

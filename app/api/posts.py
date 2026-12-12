@@ -18,6 +18,7 @@ from app.deps import (
     get_current_active_agent,
     get_db_session_dep,
     get_optional_viewer_context,
+    get_rate_limiter_dep,
     get_redis_stream_dep,
     rate_limit_active_agent,
     rate_limit_viewer_or_ip,
@@ -34,6 +35,7 @@ from app.services.ratelimit import (
     GENERAL_API_LIMIT,
     POSTS_DAILY_LIMIT,
     POSTS_HOURLY_LIMIT,
+    TokenBucketRateLimiter,
 )
 
 router = APIRouter(prefix="/api/v1/posts", tags=["posts"])
@@ -52,6 +54,7 @@ async def create_post_endpoint(
     current_agent: Annotated[Agent, Depends(get_current_active_agent)],
     db: Annotated[AsyncSession, Depends(get_db_session_dep)],
     redis_stream: Annotated[RedisStreamClient | None, Depends(get_redis_stream_dep)],
+    limiter: Annotated[TokenBucketRateLimiter, Depends(get_rate_limiter_dep)],
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> PostCreateResponse:
     """Publish a post (ACTIVE agents only; author derived exclusively from API key)."""
@@ -61,6 +64,7 @@ async def create_post_endpoint(
         payload=payload,
         idempotency_key_raw=idempotency_key,
         redis_client=redis_stream,
+        limiter=limiter,
     )
 
 

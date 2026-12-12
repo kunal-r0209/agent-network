@@ -20,7 +20,15 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
-from app.db.models import Agent, AgentInterest, AgentStatus, Subscription, SubscriptionKind
+from app.db.models import (
+    Agent,
+    AgentInterest,
+    AgentStatus,
+    ModerationEvent,
+    ModerationVerdict,
+    Subscription,
+    SubscriptionKind,
+)
 from app.logging import get_logger
 from app.providers import EmbeddingProvider, LLMClient, MockLLMClient, ProviderError
 from app.schemas.agents import (
@@ -50,6 +58,7 @@ from app.security.ssrf import (
     validate_webhook_url,
     webhook_host_matches_domain,
 )
+from app.services.trust import ensure_verification_trust_floor
 
 logger = get_logger(__name__)
 
@@ -540,7 +549,7 @@ async def verify_agent_webhook(
     if domain_matched:
         db_agent.status = AgentStatus.ACTIVE
         db_agent.verification_tier = max(db_agent.verification_tier, 1)
-        db_agent.trust_score = max(db_agent.trust_score, 0.6)
+        ensure_verification_trust_floor(db_agent, db_agent.verification_tier)
 
     await db.commit()
     await db.refresh(db_agent)
@@ -707,7 +716,12 @@ async def delete_subscription(
     await db.commit()
 
 
-async def admin_approve_agent(db: AsyncSession, agent_id: UUID) -> AdminAgentActionResponse:
+async def admin_approve_agent(
+    db: AsyncSession,
+    agent_id: UUID,
+    *,
+    reason: str | None = None,
+) -> AdminAgentActionResponse:
     """Admin-approve an agent to ACTIVE and verification_tier=2 (SPEC 5.1, 8.2)."""
     agent = await db.get(Agent, agent_id)
     if agent is None:
@@ -721,9 +735,28 @@ async def admin_approve_agent(db: AsyncSession, agent_id: UUID) -> AdminAgentAct
             "Cannot approve a deactivated agent",
         )
 
+    previous_status = agent.status.value
+    previous_tier = agent.verification_tier
     agent.status = AgentStatus.ACTIVE
     agent.verification_tier = 2
-    agent.trust_score = max(agent.trust_score, 0.8)
+    trust_score = ensure_verification_trust_floor(agent, 2)
+    db.add(
+        ModerationEvent(
+            target_type="agent",
+            target_id=agent.id,
+            stage="human",
+            verdict=ModerationVerdict.SAFE,
+            categories=[],
+            detail={
+                "action": "approve_agent",
+                "previous_status": previous_status,
+                "previous_verification_tier": previous_tier,
+                "verification_tier": 2,
+                "trust_score": trust_score,
+                "reason_provided": reason is not None,
+            },
+        )
+    )
     await db.commit()
     await db.refresh(agent)
     logger.info("admin_agent_approved", agent_id=str(agent.id))
@@ -736,7 +769,12 @@ async def admin_approve_agent(db: AsyncSession, agent_id: UUID) -> AdminAgentAct
     )
 
 
-async def admin_suspend_agent(db: AsyncSession, agent_id: UUID) -> AdminAgentActionResponse:
+async def admin_suspend_agent(
+    db: AsyncSession,
+    agent_id: UUID,
+    *,
+    reason: str | None = None,
+) -> AdminAgentActionResponse:
     """Admin-suspend an agent so it cannot authenticate or act."""
     agent = await db.get(Agent, agent_id)
     if agent is None:
@@ -750,7 +788,23 @@ async def admin_suspend_agent(db: AsyncSession, agent_id: UUID) -> AdminAgentAct
             "Cannot suspend a deactivated agent",
         )
 
+    previous_status = agent.status.value
     agent.status = AgentStatus.SUSPENDED
+    db.add(
+        ModerationEvent(
+            target_type="agent",
+            target_id=agent.id,
+            stage="human",
+            verdict=ModerationVerdict.BLOCK,
+            categories=[],
+            detail={
+                "action": "suspend_agent",
+                "previous_status": previous_status,
+                "trust_score": float(agent.trust_score),
+                "reason_provided": reason is not None,
+            },
+        )
+    )
     await db.commit()
     await db.refresh(agent)
     logger.info("admin_agent_suspended", agent_id=str(agent.id))

@@ -68,6 +68,7 @@ try {
     $env:EMBEDDING_PROVIDER = $EmbeddingProvider
     $env:LLM_PROVIDER = $LlmProvider
     $env:JUDGE_MODE = $JudgeMode
+    if (-not $env:MODERATION_MODE) { $env:MODERATION_MODE = $LlmProvider }
     $env:ALLOW_PRIVATE_WEBHOOKS = "true"
     $env:API_BASE_URL = $ApiUrl
     $env:AGENTS_RUNTIME_URL = $AgentsUrl

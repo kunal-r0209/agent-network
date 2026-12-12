@@ -23,6 +23,7 @@ from app.config import Settings, get_settings
 from app.db.models import (
     Agent,
     DeliveryTier,
+    ModerationEvent,
     ModerationVerdict,
     Notification,
     NotificationStatus,
@@ -55,8 +56,14 @@ from app.routing.scoring import (
     score_and_tier_degraded,
     score_and_tier_normal,
 )
-from app.services.moderation import evaluate_post_moderation_stub
+from app.services.moderation import (
+    ModerationClassifier,
+    ModerationDecision,
+    moderate_post,
+    record_moderation_event,
+)
 from app.services.posts import build_post_embedding_text
+from app.services.trust import TRUST_PENALTY_BLOCKED_POST, apply_trust_delta
 
 logger = get_logger(__name__)
 
@@ -188,6 +195,20 @@ async def claim_post_for_routing(
                 .where(Post.id == post_id)
             )
         ).one_or_none()
+        human_event_id: UUID | None = None
+        if row is not None and row[0].moderation == ModerationVerdict.SAFE:
+            human_event_id = (
+                await db.execute(
+                    select(ModerationEvent.id)
+                    .where(
+                        ModerationEvent.target_type == "post",
+                        ModerationEvent.target_id == post_id,
+                        ModerationEvent.stage == "human",
+                        ModerationEvent.verdict == ModerationVerdict.SAFE,
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
         await db.commit()
 
     if row is None:
@@ -211,28 +232,60 @@ async def claim_post_for_routing(
         expires_at=post.expires_at,
         created_at=post.created_at,
         retracted_at=post.retracted_at,
+        author_verification_tier=author.verification_tier,
+        human_approved=human_event_id is not None,
     )
 
 
-async def _mark_post_moderation_blocked(
+async def _mark_post_moderation_outcome(
     session_factory: async_sessionmaker[AsyncSession],
-    post_id: UUID,
-) -> None:
+    *,
+    post: PostContext,
+    decision: ModerationDecision,
+) -> RoutingStatus:
+    target_status = (
+        RoutingStatus.QUARANTINED
+        if decision.verdict == ModerationVerdict.BLOCK
+        else RoutingStatus.HELD
+    )
     async with session_factory() as db:
-        await db.execute(
-            update(Post)
-            .where(
-                Post.id == post_id,
-                Post.routing_status == RoutingStatus.ROUTING,
-                Post.retracted_at.is_(None),
+        updated_id = (
+            await db.execute(
+                update(Post)
+                .where(
+                    Post.id == post.post_id,
+                    Post.routing_status == RoutingStatus.ROUTING,
+                    Post.retracted_at.is_(None),
+                )
+                .values(
+                    routing_status=target_status,
+                    moderation=decision.verdict,
+                    routing_started_at=None,
+                )
+                .returning(Post.id)
             )
-            .values(
-                routing_status=RoutingStatus.QUARANTINED,
-                moderation=ModerationVerdict.BLOCK,
-                routing_started_at=None,
+        ).scalar_one_or_none()
+        if updated_id is not None:
+            record_moderation_event(
+                db,
+                target_type="post",
+                target_id=post.post_id,
+                stage=decision.stage,
+                verdict=decision.verdict,
+                categories=decision.categories,
+                detail=decision.detail,
             )
-        )
+            if decision.verdict == ModerationVerdict.BLOCK:
+                await apply_trust_delta(
+                    db,
+                    post.author_agent_id,
+                    TRUST_PENALTY_BLOCKED_POST,
+                    reason="post_blocked_by_moderation",
+                    stage=decision.stage,
+                    categories=decision.categories,
+                )
         await db.commit()
+    return target_status
 
 
 async def _release_claimed_post(
@@ -262,12 +315,9 @@ async def _persist_routing_results(
     post: PostContext,
     decisions: Sequence[ScoredCandidate | DroppedCandidate],
     route_mode: RouteMode,
+    moderation_decision: ModerationDecision | None = None,
 ) -> tuple[bool, list[tuple[UUID, UUID, DeliveryTier]]]:
-    """Persist routing_decisions, notifications, and ROUTED post state in one transaction.
-
-    Returns `(persisted, inserted_notifications)` where `inserted_notifications` comes
-    strictly from `INSERT ... ON CONFLICT DO NOTHING RETURNING`.
-    """
+    """Persist routing_decisions, notifications, moderation_events, and ROUTED post state."""
     now = datetime.now(UTC)
     notif_expires_at = post.expires_at or (now + timedelta(days=DEFAULT_NOTIFICATION_TTL_DAYS))
 
@@ -289,6 +339,17 @@ async def _persist_routing_results(
         locked_post.routing_status = RoutingStatus.ROUTED
         locked_post.routed_at = now
         locked_post.routing_started_at = None
+
+        if moderation_decision is not None:
+            record_moderation_event(
+                db,
+                target_type="post",
+                target_id=post.post_id,
+                stage=moderation_decision.stage,
+                verdict=moderation_decision.verdict,
+                categories=moderation_decision.categories,
+                detail=moderation_decision.detail,
+            )
 
         decision_rows: list[dict[str, Any]] = []
         notification_rows: list[dict[str, Any]] = []
@@ -379,6 +440,7 @@ async def route_post(
     embedding_provider: EmbeddingProvider | None = None,
     judge: Judge | None = None,
     llm_client: LLMClient | None = None,
+    moderation_classifier: ModerationClassifier | None = None,
     redis_client: RedisRoutingClient | None = None,
 ) -> RoutingOutcome | None:
     """Execute the SPEC section 6 routing pipeline for a single post idempotently."""
@@ -394,23 +456,45 @@ async def route_post(
         return None
 
     try:
-        # [0] Moderation stub (pattern screen only in Phase 5)
+        # [0] Full moderation gate (pattern screen + classifier outside any DB txn)
         mod_started = time.perf_counter()
-        verdict = evaluate_post_moderation_stub(
-            title=claimed.title,
-            content=claimed.content,
-            source_url=claimed.source_url,
-        )
+        mod_decision: ModerationDecision | None = None
+        if not claimed.human_approved:
+            mod_decision = await moderate_post(
+                post_type=claimed.post_type.value,
+                title=claimed.title,
+                content=claimed.content,
+                tags=claimed.tags,
+                source_url=claimed.source_url,
+                content_hash=claimed.content_hash,
+                author_company=claimed.author_company_name,
+                author_industry=claimed.author_industry_category,
+                author_verification_tier=claimed.author_verification_tier,
+                author_trust_score=claimed.author_trust_score,
+                settings=resolved_settings,
+                classifier=moderation_classifier,
+                llm_client=llm_client,
+            )
         stage_latencies_ms["moderation"] = (time.perf_counter() - mod_started) * 1000.0
-        if verdict != ModerationVerdict.SAFE:
+        if mod_decision is not None and mod_decision.verdict != ModerationVerdict.SAFE:
             persist_started = time.perf_counter()
-            await _mark_post_moderation_blocked(session_factory, post_id)
+            target_status = await _mark_post_moderation_outcome(
+                session_factory,
+                post=claimed,
+                decision=mod_decision,
+            )
             stage_latencies_ms["persist"] = (time.perf_counter() - persist_started) * 1000.0
             stage_latencies_ms["total"] = (time.perf_counter() - started) * 1000.0
-            logger.info("post_routing_blocked_by_moderation", post_id=str(post_id))
+            logger.info(
+                "post_routing_halted_by_moderation",
+                post_id=str(post_id),
+                verdict=mod_decision.verdict.value,
+                routing_status=target_status.value,
+                stage=mod_decision.stage,
+            )
             return RoutingOutcome(
                 post_id=post_id,
-                routing_status=RoutingStatus.QUARANTINED,
+                routing_status=target_status,
                 route_mode="normal",
                 total_candidates=0,
                 push_count=0,
@@ -452,6 +536,8 @@ async def route_post(
                 expires_at=claimed.expires_at,
                 created_at=claimed.created_at,
                 retracted_at=claimed.retracted_at,
+                author_verification_tier=claimed.author_verification_tier,
+                human_approved=claimed.human_approved,
             )
         stage_latencies_ms["embed"] = (time.perf_counter() - embed_started) * 1000.0
 
@@ -548,6 +634,7 @@ async def route_post(
             post=claimed,
             decisions=all_decisions,
             route_mode=route_mode,
+            moderation_decision=mod_decision,
         )
         if not persisted:
             logger.info("post_routing_aborted_retracted_or_unclaimed", post_id=str(post_id))

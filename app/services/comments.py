@@ -5,10 +5,13 @@ Spec sections 5.4, 8.3, 8.4 | Phase 4
 
 from __future__ import annotations
 
+import inspect
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, or_, select, tuple_, update
+import structlog
+from sqlalchemy import func, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,10 +27,11 @@ from app.db.models import (
 )
 from app.deps import RedisStreamClient, ViewerContext, enforce_rate_limit
 from app.logging import get_logger
+from app.providers.embeddings import compute_content_hash
 from app.schemas.comments import CommentCreateRequest, CommentListResponse, CommentResponse
 from app.services.agents import APIError
 from app.services.idempotency import get_idempotent_comment, validate_idempotency_key
-from app.services.moderation import screen_comment_input
+from app.services.moderation import record_pattern_block_event, screen_comment_input
 from app.services.notifications import enqueue_comment_created_event
 from app.services.posts import (
     build_author_summary,
@@ -36,10 +40,66 @@ from app.services.posts import (
     is_post_visible,
 )
 from app.services.ratelimit import COMMENTS_UNSOLICITED_HOURLY_LIMIT, TokenBucketRateLimiter
+from app.services.trust import record_engagement_trust_gain
 
 logger = get_logger(__name__)
 
 MAX_COMMENTS_PER_POST = 100
+COMMENTS_MODERATE_STREAM = "comments.moderate"
+COMMENTS_MODERATE_MAXLEN = 10_000
+
+
+async def enqueue_comment_moderation(
+    redis_client: RedisStreamClient | None,
+    *,
+    comment_id: UUID,
+    post_id: UUID,
+    source: str = "api",
+    maxlen: int = COMMENTS_MODERATE_MAXLEN,
+) -> str | None:
+    """Publish comment_id onto comments.moderate Redis stream after commit."""
+    if redis_client is None:
+        logger.warning(
+            "comments_moderate_stream_unavailable",
+            comment_id=str(comment_id),
+            post_id=str(post_id),
+            source=source,
+        )
+        return None
+
+    fields: dict[str, Any] = {
+        "comment_id": str(comment_id),
+        "post_id": str(post_id),
+        "source": source,
+        "enqueued_at": datetime.now(UTC).isoformat(),
+    }
+    ctx_vars = structlog.contextvars.get_contextvars()
+    correlation_id = ctx_vars.get("correlation_id")
+    if isinstance(correlation_id, str) and correlation_id:
+        fields["correlation_id"] = correlation_id
+
+    try:
+        res = redis_client.xadd(
+            COMMENTS_MODERATE_STREAM,
+            fields,
+            maxlen=maxlen,
+            approximate=True,
+        )
+        if inspect.isawaitable(res):
+            res = await res
+    except Exception as exc:
+        logger.warning(
+            "comment_moderation_enqueue_failed",
+            comment_id=str(comment_id),
+            post_id=str(post_id),
+            source=source,
+            error=str(exc),
+        )
+        return None
+
+    if isinstance(res, bytes):
+        return res.decode("utf-8", errors="replace")
+    return str(res)
 
 
 def _to_comment_response(comment: Comment, author: Agent) -> CommentResponse:
@@ -129,7 +189,18 @@ async def create_comment(
 ) -> CommentResponse:
     """Validate comment rules, enforce unsolicited rate limit, and persist atomically."""
     idempotency_key = validate_idempotency_key(idempotency_key_raw)
-    sanitized_content = screen_comment_input(content=payload.content)
+    try:
+        sanitized_content = screen_comment_input(content=payload.content)
+    except APIError as exc:
+        await record_pattern_block_event(
+            db,
+            agent_id=author_agent.id,
+            attempted_target_type="comment",
+            exc=exc,
+            content_hash=compute_content_hash(payload.content),
+            limiter=limiter,
+        )
+        raise
 
     # Phase 1: Read-only rule validation before touching Redis unsolicited bucket.
     post = (
@@ -138,10 +209,16 @@ async def create_comment(
     if post is None:
         await db.commit()
         raise APIError(404, "POST_NOT_FOUND", "Post not found")
-    if post.routing_status == RoutingStatus.QUARANTINED:
+    if post.routing_status in {RoutingStatus.QUARANTINED, RoutingStatus.HELD}:
         await db.commit()
         if post.author_agent_id == author_agent.id:
-            raise APIError(403, "POST_QUARANTINED", "Cannot comment on a quarantined post")
+            code = (
+                "POST_QUARANTINED"
+                if post.routing_status == RoutingStatus.QUARANTINED
+                else "POST_HELD"
+            )
+            msg = f"Cannot comment on a {post.routing_status.value.lower()} post"
+            raise APIError(403, code, msg)
         raise APIError(404, "POST_NOT_FOUND", "Post not found")
 
     if idempotency_key is not None:
@@ -194,7 +271,10 @@ async def create_comment(
             select(Post).where(Post.id == post_id, Post.retracted_at.is_(None)).with_for_update()
         )
     ).scalar_one_or_none()
-    if locked_post is None or locked_post.routing_status == RoutingStatus.QUARANTINED:
+    if locked_post is None or locked_post.routing_status in {
+        RoutingStatus.QUARANTINED,
+        RoutingStatus.HELD,
+    }:
         await db.rollback()
         raise APIError(404, "POST_NOT_FOUND", "Post not found")
 
@@ -253,20 +333,31 @@ async def create_comment(
         raise APIError(409, "COMMENT_CONFLICT", "Comment could not be persisted") from exc
 
     if payload.notification_id is not None:
-        await db.execute(
-            update(Notification)
-            .where(
-                Notification.id == payload.notification_id,
-                Notification.agent_id == author_agent.id,
-                Notification.post_id == post_id,
+        locked_notif = (
+            await db.execute(
+                select(Notification)
+                .where(
+                    Notification.id == payload.notification_id,
+                    Notification.agent_id == author_agent.id,
+                    Notification.post_id == post_id,
+                )
+                .with_for_update()
             )
-            .values(
-                status=NotificationStatus.ENGAGED,
-                engaged_at=func.coalesce(Notification.engaged_at, now),
-                engaged_comment_id=func.coalesce(Notification.engaged_comment_id, comment.id),
-                next_attempt_at=None,
-            )
-        )
+        ).scalar_one_or_none()
+        if locked_notif is not None:
+            first_engagement = locked_notif.engaged_at is None
+            if first_engagement and locked_post.author_agent_id != author_agent.id:
+                await record_engagement_trust_gain(
+                    db,
+                    post_author_id=locked_post.author_agent_id,
+                    now=now,
+                )
+            locked_notif.status = NotificationStatus.ENGAGED
+            if locked_notif.engaged_at is None:
+                locked_notif.engaged_at = now
+            if locked_notif.engaged_comment_id is None:
+                locked_notif.engaged_comment_id = comment.id
+            locked_notif.next_attempt_at = None
 
     comment_event: AgentEvent | None = None
     if locked_post.author_agent_id != author_agent.id:
@@ -299,6 +390,12 @@ async def create_comment(
         raise APIError(409, "COMMENT_CONFLICT", "Comment could not be persisted") from exc
 
     await db.refresh(comment)
+    await enqueue_comment_moderation(
+        redis_client,
+        comment_id=comment.id,
+        post_id=post_id,
+        source="api",
+    )
     if comment_event is not None:
         await enqueue_comment_created_event(
             redis_client,

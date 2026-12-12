@@ -27,7 +27,7 @@ from app.db.models import (
     PostType,
     RoutingStatus,
 )
-from app.deps import RedisStreamClient, ViewerContext
+from app.deps import RedisStreamClient, ViewerContext, enforce_rate_limit
 from app.logging import get_logger
 from app.providers.embeddings import compute_content_hash
 from app.schemas.posts import (
@@ -41,7 +41,8 @@ from app.schemas.posts import (
 )
 from app.services.agents import APIError
 from app.services.idempotency import get_idempotent_post, validate_idempotency_key
-from app.services.moderation import screen_post_input
+from app.services.moderation import record_pattern_block_event, screen_post_input
+from app.services.ratelimit import DUPLICATE_POST_LIMIT, TokenBucketRateLimiter
 
 logger = get_logger(__name__)
 
@@ -95,10 +96,10 @@ def decode_time_cursor(raw_cursor: str) -> tuple[datetime, UUID]:
 
 
 def is_post_visible(post: Post, viewer: ViewerContext) -> bool:
-    """Enforce visibility rules: retracted posts hidden; QUARANTINED visible to author/admin."""
+    """Enforce visibility rules: retracted hidden; HELD/QUARANTINED only to author/admin."""
     if post.retracted_at is not None:
         return False
-    if post.routing_status == RoutingStatus.QUARANTINED:
+    if post.routing_status in {RoutingStatus.QUARANTINED, RoutingStatus.HELD}:
         if viewer.is_admin:
             return True
         return viewer.agent is not None and viewer.agent.id == post.author_agent_id
@@ -188,14 +189,34 @@ async def create_post(
     payload: PostCreateRequest,
     idempotency_key_raw: str | None,
     redis_client: RedisStreamClient | None,
+    limiter: TokenBucketRateLimiter | None = None,
 ) -> PostCreateResponse:
     """Screen, persist as PENDING, commit, and only then enqueue to posts.new."""
     idempotency_key = validate_idempotency_key(idempotency_key_raw)
-    screened = screen_post_input(
-        title=payload.title,
-        content=payload.content,
-        source_url=payload.source_url,
-    )
+    try:
+        screened = screen_post_input(
+            title=payload.title,
+            content=payload.content,
+            source_url=payload.source_url,
+        )
+    except APIError as exc:
+        raw_hash = compute_content_hash(
+            build_post_embedding_text(
+                payload.post_type,
+                payload.title,
+                payload.content,
+                payload.tags,
+            )
+        )
+        await record_pattern_block_event(
+            db,
+            agent_id=author_agent.id,
+            attempted_target_type="post",
+            exc=exc,
+            content_hash=raw_hash,
+            limiter=limiter,
+        )
+        raise
 
     if idempotency_key is not None:
         existing = await get_idempotent_post(
@@ -220,6 +241,14 @@ async def create_post(
         payload.tags,
     )
     content_hash = compute_content_hash(canonical_text)
+
+    if limiter is not None:
+        await enforce_rate_limit(
+            limiter,
+            DUPLICATE_POST_LIMIT,
+            f"{author_agent.id}:{content_hash}",
+            message_prefix="Duplicate post limit exceeded",
+        )
 
     post = Post(
         author_agent_id=author_agent.id,
@@ -331,7 +360,7 @@ async def list_posts_feed(
         .join(Agent, Agent.id == Post.author_agent_id)
         .where(
             Post.retracted_at.is_(None),
-            Post.routing_status != RoutingStatus.QUARANTINED,
+            Post.routing_status.notin_([RoutingStatus.QUARANTINED, RoutingStatus.HELD]),
         )
     )
 

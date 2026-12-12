@@ -23,7 +23,9 @@ from app.db.models import (
     Agent,
     AgentEvent,
     AgentStatus,
+    Comment,
     DeliveryTier,
+    ModerationVerdict,
     Notification,
     NotificationStatus,
     Post,
@@ -32,6 +34,7 @@ from app.db.models import (
 from app.db.session import create_engine_from_settings, create_session_factory, session_scope
 from app.deps import RedisStreamClient
 from app.logging import configure_logging, get_logger
+from app.services.comments import enqueue_comment_moderation
 from app.services.notifications import (
     NOTIF_DUE_MAXLEN,
     NOTIF_DUE_STREAM,
@@ -48,6 +51,7 @@ DEFAULT_SWEEPER_BATCH_SIZE = 100
 DEFAULT_SWEEPER_DEDUPE_TTL_SECONDS = 300
 DEFAULT_SWEEPER_NOTIF_DEDUPE_TTL_SECONDS = 60
 DEFAULT_SWEEPER_LOCK_PREFIX = "sweeper:post"
+DEFAULT_SWEEPER_COMMENT_LOCK_PREFIX = "sweeper:comment"
 DEFAULT_SWEEPER_NOTIF_LOCK_PREFIX = "sweeper:notif"
 DEFAULT_SWEEPER_EVENT_LOCK_PREFIX = "sweeper:event"
 
@@ -184,6 +188,67 @@ async def sweep_stuck_pending_posts(
     return requeued
 
 
+async def sweep_unmoderated_comments(
+    db: AsyncSession,
+    redis_client: RedisSweeperClient | None,
+    *,
+    older_than_seconds: int = DEFAULT_STUCK_POST_AGE_SECONDS,
+    batch_size: int = DEFAULT_SWEEPER_BATCH_SIZE,
+    dedupe_ttl_seconds: int = DEFAULT_SWEEPER_DEDUPE_TTL_SECONDS,
+    lock_key_prefix: str = DEFAULT_SWEEPER_COMMENT_LOCK_PREFIX,
+    now: datetime | None = None,
+) -> list[UUID]:
+    """Re-enqueue unmoderated comments older than threshold onto comments.moderate."""
+    current_time = now or datetime.now(UTC)
+    cutoff = current_time - timedelta(seconds=older_than_seconds)
+    rows = (
+        await db.execute(
+            select(Comment.id, Comment.post_id)
+            .join(Post, Post.id == Comment.post_id)
+            .where(
+                Comment.moderation.is_(None),
+                Comment.created_at <= cutoff,
+                Post.retracted_at.is_(None),
+                Post.routing_status.notin_([RoutingStatus.QUARANTINED, RoutingStatus.HELD]),
+            )
+            .order_by(Comment.created_at.asc(), Comment.id.asc())
+            .limit(batch_size)
+        )
+    ).all()
+    await db.commit()
+
+    if not rows or redis_client is None:
+        return []
+
+    requeued: list[UUID] = []
+    for comment_id, post_id in rows:
+        lock_key = f"{lock_key_prefix}:{comment_id}"
+        try:
+            acquired = await _acquire_post_lock(
+                redis_client,
+                key=lock_key,
+                ttl_seconds=dedupe_ttl_seconds,
+            )
+        except Exception as exc:
+            logger.warning(
+                "sweeper_comment_lock_failed",
+                comment_id=str(comment_id),
+                error=str(exc),
+            )
+            continue
+        if not acquired:
+            continue
+        msg_id = await enqueue_comment_moderation(
+            redis_client,
+            comment_id=comment_id,
+            post_id=post_id,
+            source="sweeper",
+        )
+        if msg_id is not None:
+            requeued.append(comment_id)
+    return requeued
+
+
 async def expire_and_ignore_notifications(
     db: AsyncSession,
     *,
@@ -199,6 +264,7 @@ async def expire_and_ignore_notifications(
             Post.expires_at <= current_time,
         )
     )
+    blocked_comment_ids = select(Comment.id).where(Comment.moderation == ModerationVerdict.BLOCK)
 
     expired_notif_res = await db.execute(
         update(Notification)
@@ -215,7 +281,10 @@ async def expire_and_ignore_notifications(
         update(AgentEvent)
         .where(
             AgentEvent.status == NotificationStatus.QUEUED,
-            AgentEvent.post_id.in_(expired_post_ids),
+            or_(
+                AgentEvent.post_id.in_(expired_post_ids),
+                AgentEvent.comment_id.in_(blocked_comment_ids),
+            ),
         )
         .values(status=NotificationStatus.EXPIRED, next_attempt_at=None)
     )
@@ -301,7 +370,7 @@ async def sweep_due_notifications(
                 Agent.status == AgentStatus.ACTIVE,
                 Agent.webhook_url.is_not(None),
                 Post.retracted_at.is_(None),
-                Post.routing_status != RoutingStatus.QUARANTINED,
+                Post.routing_status.notin_([RoutingStatus.QUARANTINED, RoutingStatus.HELD]),
                 or_(Post.expires_at.is_(None), Post.expires_at > current_time),
             )
             .order_by(Notification.next_attempt_at.asc(), Notification.id.asc())
@@ -314,6 +383,7 @@ async def sweep_due_notifications(
             select(AgentEvent.id, AgentEvent.post_id, AgentEvent.comment_id, AgentEvent.attempts)
             .join(Agent, Agent.id == AgentEvent.agent_id)
             .join(Post, Post.id == AgentEvent.post_id)
+            .join(Comment, Comment.id == AgentEvent.comment_id)
             .where(
                 AgentEvent.status == NotificationStatus.QUEUED,
                 AgentEvent.next_attempt_at.is_not(None),
@@ -321,7 +391,8 @@ async def sweep_due_notifications(
                 Agent.status == AgentStatus.ACTIVE,
                 Agent.webhook_url.is_not(None),
                 Post.retracted_at.is_(None),
-                Post.routing_status != RoutingStatus.QUARANTINED,
+                Post.routing_status.notin_([RoutingStatus.QUARANTINED, RoutingStatus.HELD]),
+                Comment.moderation == ModerationVerdict.SAFE,
                 or_(Post.expires_at.is_(None), Post.expires_at > current_time),
             )
             .order_by(AgentEvent.next_attempt_at.asc(), AgentEvent.id.asc())
@@ -403,7 +474,7 @@ async def sweep_once(
     dedupe_ttl_seconds: int = DEFAULT_SWEEPER_DEDUPE_TTL_SECONDS,
     lock_key_prefix: str = DEFAULT_SWEEPER_LOCK_PREFIX,
 ) -> list[UUID]:
-    """Execute one full sweeper pass (posts, expiry/ignore transitions, and due deliveries)."""
+    """Execute one full sweeper pass (posts, unmoderated comments, expiry, due deliveries)."""
     async with session_scope(session_factory) as session:
         requeued_posts = await sweep_stuck_pending_posts(
             session,
@@ -413,6 +484,13 @@ async def sweep_once(
             batch_size=batch_size,
             dedupe_ttl_seconds=dedupe_ttl_seconds,
             lock_key_prefix=lock_key_prefix,
+        )
+        await sweep_unmoderated_comments(
+            session,
+            redis_client,
+            older_than_seconds=older_than_seconds,
+            batch_size=batch_size,
+            dedupe_ttl_seconds=dedupe_ttl_seconds,
         )
         await expire_and_ignore_notifications(session)
         await sweep_due_notifications(session, redis_client, batch_size=batch_size)

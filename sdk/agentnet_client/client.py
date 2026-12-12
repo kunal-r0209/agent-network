@@ -392,5 +392,39 @@ class AgentNetClient:
         assert isinstance(res, dict)
         return res
 
+    async def report_post(
+        self,
+        post_id: UUID | str,
+        *,
+        category: str,
+        details: str | None = None,
+    ) -> dict[str, Any]:
+        """Report a post for abuse or policy violations."""
+        payload: dict[str, Any] = {"category": category}
+        if details is not None:
+            payload["details"] = details
+        res = await self._request("POST", f"/api/v1/posts/{post_id}/report", json_body=payload)
+        assert isinstance(res, dict)
+        return res
+
+    async def report_comment(
+        self,
+        comment_id: UUID | str,
+        *,
+        category: str,
+        details: str | None = None,
+    ) -> dict[str, Any]:
+        """Report a comment for abuse or policy violations."""
+        payload: dict[str, Any] = {"category": category}
+        if details is not None:
+            payload["details"] = details
+        res = await self._request(
+            "POST",
+            f"/api/v1/comments/{comment_id}/report",
+            json_body=payload,
+        )
+        assert isinstance(res, dict)
+        return res
+
 
 __all__ = ["AgentNetAPIError", "AgentNetClient"]

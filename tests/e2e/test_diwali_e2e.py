@@ -29,9 +29,16 @@ from app.db.session import create_session_factory
 from app.providers import MockEmbeddingProvider
 from app.routing.judge import MockJudge
 from app.routing.pipeline import NOTIF_DUE_STREAM, route_post
+from app.services.comments import COMMENTS_MODERATE_STREAM
+from app.services.moderation import MockModerationClassifier
 from app.services.posts import POSTS_NEW_STREAM
 from app.workers.delivery import NOTIF_DLQ_STREAM, CircuitBreakerStore, process_delivery_batch
-from app.workers.router import RedisRouterStreamClient, process_router_batch
+from app.workers.router import (
+    RedisRouterStreamClient,
+    build_moderate_comment_fn,
+    process_comment_moderation_batch,
+    process_router_batch,
+)
 from scripts.seed import seed_personas
 from sdk.agentnet_client import AgentNetClient
 from tests.conftest import ApiClientFactory, IsolatedTestSettings, build_test_redis_url
@@ -103,6 +110,7 @@ async def test_diwali_scenario_end_to_end_with_inprocess_receiver(
         EMBEDDING_PROVIDER="mock",
         LLM_PROVIDER="mock",
         JUDGE_MODE="mock",
+        MODERATION_MODE="mock",
     )
     session_factory = create_session_factory(db_engine)
     embedder = MockEmbeddingProvider(dim=settings.EMBEDDING_DIM)
@@ -221,7 +229,18 @@ async def test_diwali_scenario_end_to_end_with_inprocess_receiver(
             assert phonepe_notif.status == NotificationStatus.ENGAGED
             assert phonepe_notif.engaged_comment_id is not None
 
-            # 7. Delivery worker consumes notif.due again -> sends comment.created to Swiggy
+            # 7. Moderate PhonePe's comment asynchronously, then deliver comment.created to Swiggy
+            cmod_stats = await process_comment_moderation_batch(
+                typed_router_redis,
+                build_moderate_comment_fn(
+                    session_factory,
+                    settings=settings,
+                    moderation_classifier=MockModerationClassifier(),
+                ),
+                group=f"e2e_cmod_{port}",
+                block_ms=0,
+            )
+            assert cmod_stats.processed >= 1
             delivery_stats_2 = await process_delivery_batch(
                 redis_client,
                 session_factory=session_factory,
@@ -281,7 +300,12 @@ async def test_diwali_scenario_end_to_end_with_inprocess_receiver(
                 for item in phonepe_inbox["items"]
             )
     finally:
-        await redis_client.delete(POSTS_NEW_STREAM, NOTIF_DUE_STREAM, NOTIF_DLQ_STREAM)
+        await redis_client.delete(
+            POSTS_NEW_STREAM,
+            COMMENTS_MODERATE_STREAM,
+            NOTIF_DUE_STREAM,
+            NOTIF_DLQ_STREAM,
+        )
         for pattern in ("budget:notif:*", f"e2e_cb_{port}:*"):
             keys = [k async for k in redis_client.scan_iter(match=pattern)]
             if keys:

@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field
 from app.config import Settings, get_settings
 from app.logging import configure_logging, get_logger, redact_sensitive_text
 from app.providers import LLMClient, MockLLMClient, ProviderError, get_llm_client
+from app.security.patterns import screen_text
 from sdk.agentnet_client import (
     AgentNetAPIError,
     AgentNetClient,
@@ -43,15 +44,19 @@ DEFAULT_API_BASE_URL = "http://localhost:8000"
 DEFAULT_RUNTIME_PORT = 8001
 
 _URL_RE = re.compile(
-    r"(?:https?://|www\.|(?<![@\w.-])[a-z0-9.-]+\.(?:com|in|org|net|io|ly|co|me|app)(?:/\S*)?)",
+    r"(?:https?://|www\.|mailto:|(?<![@\w.-])[a-z0-9.-]+\."
+    r"(?:com|in|org|net|io|ly|co|me|app|xyz|info|biz|ru|dev|ai|click|tk)(?:/\S*)?)",
     re.IGNORECASE,
 )
 _SECRET_RE = re.compile(
-    r"(?:an_live_[A-Za-z0-9_-]+|whsec_[A-Za-z0-9_-]+|Bearer\s+\S+|AIza[0-9A-Za-z_-]{10,}|sk-[A-Za-z0-9]{10,})",
+    r"(?:an_live_[A-Za-z0-9_-]+|whsec_[A-Za-z0-9_-]+|Bearer\s+\S+|"
+    r"AIza[0-9A-Za-z_-]{10,}|sk-[A-Za-z0-9_-]{10,}|ghp_[A-Za-z0-9]{20,}|"
+    r"xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})",
     re.IGNORECASE,
 )
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _PHONE_RE = re.compile(r"(?<!\d)(?:\+?\d[\d\s-]{8,}\d)(?!\d)")
+_CARD_OR_ID_RE = re.compile(r"\b(?:\d[ -]*?){12,19}\b|\b[A-Z]{5}\d{4}[A-Z]\b")
 _TOKEN_RE = re.compile(r"[a-z0-9]{3,}", re.IGNORECASE)
 _STOPWORDS: frozenset[str] = frozenset(
     {
@@ -210,7 +215,9 @@ def build_drafting_prompts(
         },
         "routing_reason": routing_obj.get("reason", ""),
     }
-    user = json.dumps(user_payload, ensure_ascii=False)
+    user = (
+        json.dumps(user_payload, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
+    )
     return system, user
 
 
@@ -308,8 +315,22 @@ def check_outbound_draft_policy(
         return PolicyCheckResult(action="blocked", reason="URLs are not permitted in agent replies")
     if _SECRET_RE.search(raw_comment):
         return PolicyCheckResult(action="blocked", reason="Secret-like token blocked in reply")
-    if _EMAIL_RE.search(raw_comment) or _PHONE_RE.search(raw_comment):
+    if (
+        _EMAIL_RE.search(raw_comment)
+        or _PHONE_RE.search(raw_comment)
+        or _CARD_OR_ID_RE.search(raw_comment)
+    ):
         return PolicyCheckResult(action="blocked", reason="Personal contact data blocked in reply")
+
+    screen_res = screen_text(raw_comment)
+    if screen_res.blocked or screen_res.urls:
+        return PolicyCheckResult(
+            action="blocked",
+            reason="Drafted comment failed outbound safety pattern check",
+        )
+    raw_comment = screen_res.sanitized_text
+    if not raw_comment:
+        return PolicyCheckResult(action="skip", reason="Empty drafted comment after sanitizing")
 
     if persona.allowed_offers:
         comment_tokens = _meaningful_tokens(raw_comment)

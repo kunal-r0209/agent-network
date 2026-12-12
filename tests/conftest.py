@@ -280,6 +280,7 @@ async def api_client_factory(
             ALLOW_PRIVATE_WEBHOOKS=allow_private_webhooks,
             EMBEDDING_PROVIDER="mock",
             LLM_PROVIDER="mock",
+            MODERATION_MODE="mock",
         )
         test_app = create_app(settings)
         test_app.state.db_engine = db_engine

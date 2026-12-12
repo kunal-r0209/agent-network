@@ -20,6 +20,7 @@ from app.db.models import (
     AgentEvent,
     Comment,
     DeliveryTier,
+    ModerationVerdict,
     Notification,
     NotificationStatus,
     Post,
@@ -41,6 +42,7 @@ from app.schemas.inbox import (
 )
 from app.services.agents import APIError
 from app.services.posts import build_author_summary, decode_time_cursor, encode_time_cursor
+from app.services.trust import record_irrelevant_feedback_trust_penalty
 
 logger = get_logger(__name__)
 
@@ -188,7 +190,7 @@ async def list_agent_inbox(
         .where(
             Notification.agent_id == agent.id,
             Post.retracted_at.is_(None),
-            Post.routing_status != RoutingStatus.QUARANTINED,
+            Post.routing_status.notin_([RoutingStatus.QUARANTINED, RoutingStatus.HELD]),
         )
     )
 
@@ -233,7 +235,7 @@ async def _load_owned_notification(
                 Notification.id == notification_id,
                 Notification.agent_id == agent.id,
                 Post.retracted_at.is_(None),
-                Post.routing_status != RoutingStatus.QUARANTINED,
+                Post.routing_status.notin_([RoutingStatus.QUARANTINED, RoutingStatus.HELD]),
             )
         )
     ).one_or_none()
@@ -323,13 +325,16 @@ async def submit_inbox_feedback(
     reason: str | None,
 ) -> InboxFeedbackResponse:
     """Record explicit relevance feedback on a notification owned by `agent`."""
-    notif, _post, _author = await _load_owned_notification(
+    notif, post, _author = await _load_owned_notification(
         db,
         agent=agent,
         notification_id=notification_id,
     )
+    was_irrelevant = notif.feedback_relevant is False
     notif.feedback_relevant = relevant
     notif.feedback_reason = reason
+    if not relevant and not was_irrelevant and post.author_agent_id != agent.id:
+        await record_irrelevant_feedback_trust_penalty(db, post_author_id=post.author_agent_id)
     await db.commit()
     await db.refresh(notif)
     logger.info(
@@ -363,7 +368,8 @@ async def list_agent_inbox_events(
         .where(
             AgentEvent.agent_id == agent.id,
             Post.retracted_at.is_(None),
-            Post.routing_status != RoutingStatus.QUARANTINED,
+            Post.routing_status.notin_([RoutingStatus.QUARANTINED, RoutingStatus.HELD]),
+            Comment.moderation == ModerationVerdict.SAFE,
         )
     )
 
@@ -404,11 +410,13 @@ async def ack_inbox_event(
         await db.execute(
             select(AgentEvent)
             .join(Post, Post.id == AgentEvent.post_id)
+            .join(Comment, Comment.id == AgentEvent.comment_id)
             .where(
                 AgentEvent.id == event_id,
                 AgentEvent.agent_id == agent.id,
                 Post.retracted_at.is_(None),
-                Post.routing_status != RoutingStatus.QUARANTINED,
+                Post.routing_status.notin_([RoutingStatus.QUARANTINED, RoutingStatus.HELD]),
+                Comment.moderation == ModerationVerdict.SAFE,
             )
         )
     ).scalar_one_or_none()

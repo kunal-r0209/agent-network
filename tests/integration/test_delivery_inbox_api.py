@@ -30,11 +30,17 @@ from app.db.session import create_session_factory
 from app.routing.pipeline import NOTIF_DUE_STREAM
 from app.security import ssrf as ssrf_mod
 from app.security.auth import encrypt_webhook_secret, generate_api_key, generate_webhook_secret
+from app.services.comments import COMMENTS_MODERATE_STREAM
+from app.services.moderation import MockModerationClassifier
 from app.workers.delivery import (
     NOTIF_DLQ_STREAM,
     CircuitBreakerStore,
     deliver_target,
     process_delivery_batch,
+)
+from app.workers.router import (
+    build_moderate_comment_fn,
+    process_comment_moderation_batch,
 )
 from app.workers.sweeper import (
     expire_and_ignore_notifications,
@@ -787,6 +793,16 @@ async def test_comment_engages_notification_and_delivers_comment_created_to_auth
 
     settings = _delivery_settings(migrated_db_url, enc_key=enc_key, allow_private_webhooks=False)
     factory = create_session_factory(db_engine)
+    await process_comment_moderation_batch(
+        redis_client,  # type: ignore[arg-type]
+        build_moderate_comment_fn(
+            factory,
+            settings=settings,
+            moderation_classifier=MockModerationClassifier(),
+        ),
+        group=f"test_cmod_grp_{uuid4().hex[:8]}",
+        block_ms=0,
+    )
     group_name = f"test_evt_grp_{uuid4().hex[:8]}"
     async with httpx.AsyncClient(transport=httpx.MockTransport(_swiggy_hook)) as hook_client:
         stats = await process_delivery_batch(
@@ -798,6 +814,7 @@ async def test_comment_engages_notification_and_delivers_comment_created_to_auth
             group=group_name,
             block_ms=0,
         )
+    await redis_client.delete(COMMENTS_MODERATE_STREAM)
     assert stats.delivered >= 1
     assert any(
         evt["type"] == "comment.created" and evt["comment"]["id"] == str(comment_id)

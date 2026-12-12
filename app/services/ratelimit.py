@@ -96,6 +96,9 @@ COMMENTS_UNSOLICITED_HOURLY_LIMIT = RateLimitRule(
     capacity=10,
     window_seconds=3600,
 )
+REPORTS_HOURLY_LIMIT = RateLimitRule(name="reports_hourly", capacity=20, window_seconds=3600)
+DUPLICATE_POST_LIMIT = RateLimitRule(name="duplicate_post", capacity=2, window_seconds=3600)
+PATTERN_AUDIT_LIMIT = RateLimitRule(name="pattern_audit", capacity=20, window_seconds=3600)
 
 
 def _default_clock_ms() -> int:

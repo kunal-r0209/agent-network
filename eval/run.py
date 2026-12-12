@@ -827,6 +827,7 @@ def _build_eval_settings(
                 "LLM_PROVIDER": "mock",
                 "LLM_MODEL": DEFAULT_MOCK_LLM_MODEL,
                 "JUDGE_MODE": "mock",
+                "MODERATION_MODE": "mock",
             }
         )
     else:

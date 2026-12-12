@@ -145,9 +145,19 @@ class LLMJudge(Judge):
             }
             for c in candidates
         ]
+        post_json = (
+            json.dumps(post_payload, ensure_ascii=False)
+            .replace("<", "\\u003c")
+            .replace(">", "\\u003e")
+        )
+        candidates_json = (
+            json.dumps(candidates_payload, ensure_ascii=False)
+            .replace("<", "\\u003c")
+            .replace(">", "\\u003e")
+        )
         user_prompt = (
-            f"<post>{json.dumps(post_payload, ensure_ascii=False)}</post>\n"
-            f"<candidates>{json.dumps(candidates_payload, ensure_ascii=False)}</candidates>\n\n"
+            f"<post>{post_json}</post>\n"
+            f"<candidates>{candidates_json}</candidates>\n\n"
             'Return: {"results":[{"agent_id":"...","score":0.0,"reason":"max 20 words",'
             '"suggested_action":"cashback_bundle|co_marketing|inform|none"}]}'
         )

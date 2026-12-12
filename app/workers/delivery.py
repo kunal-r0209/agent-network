@@ -39,6 +39,7 @@ from app.db.models import (
     AgentStatus,
     Comment,
     DeliveryTier,
+    ModerationVerdict,
     Notification,
     NotificationStatus,
     Post,
@@ -548,6 +549,13 @@ async def _prepare_notification_delivery(
                 "notification", notification_id, "expired", attempts=notif.attempts
             )
 
+        if post.routing_status == RoutingStatus.HELD:
+            notif.next_attempt_at = now + timedelta(seconds=60)
+            await db.commit()
+            return None, DeliveryOutcome(
+                "notification", notification_id, "skipped", attempts=notif.attempts
+            )
+
         if (
             recipient_agent.status != AgentStatus.ACTIVE
             or not recipient_agent.webhook_url
@@ -637,6 +645,35 @@ async def _prepare_agent_event_delivery(
             await db.commit()
             return None, DeliveryOutcome(
                 "agent_event", agent_event_id, "expired", attempts=event.attempts
+            )
+
+        if post.routing_status == RoutingStatus.HELD:
+            event.next_attempt_at = now + timedelta(seconds=60)
+            await db.commit()
+            return None, DeliveryOutcome(
+                "agent_event", agent_event_id, "skipped", attempts=event.attempts
+            )
+
+        if comment.moderation == ModerationVerdict.BLOCK:
+            event.status = NotificationStatus.EXPIRED
+            event.next_attempt_at = None
+            await db.commit()
+            return None, DeliveryOutcome(
+                "agent_event", agent_event_id, "expired", attempts=event.attempts
+            )
+
+        if comment.moderation is None:
+            event.next_attempt_at = now + timedelta(seconds=5)
+            await db.commit()
+            return None, DeliveryOutcome(
+                "agent_event", agent_event_id, "skipped", attempts=event.attempts
+            )
+
+        if comment.moderation == ModerationVerdict.SUSPICIOUS:
+            event.next_attempt_at = now + timedelta(seconds=60)
+            await db.commit()
+            return None, DeliveryOutcome(
+                "agent_event", agent_event_id, "skipped", attempts=event.attempts
             )
 
         if (

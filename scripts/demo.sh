@@ -23,6 +23,7 @@ set +a
 export EMBEDDING_PROVIDER="$EMBED_PROV"
 export LLM_PROVIDER="$LLM_PROV"
 export JUDGE_MODE="${JUDGE_MODE:-$LLM_PROV}"
+export MODERATION_MODE="${MODERATION_MODE:-$LLM_PROV}"
 export ALLOW_PRIVATE_WEBHOOKS="true"
 
 docker compose up -d --build postgres redis api router delivery sweeper

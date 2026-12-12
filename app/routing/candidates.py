@@ -52,6 +52,8 @@ class PostContext:
     expires_at: datetime | None
     created_at: datetime
     retracted_at: datetime | None = None
+    author_verification_tier: int = 0
+    human_approved: bool = False
 
 
 @dataclass(frozen=True, slots=True)

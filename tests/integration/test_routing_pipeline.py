@@ -49,6 +49,7 @@ def _routing_settings(db_url: str, *, judge_mode: str = "mock") -> Settings:
         EMBEDDING_PROVIDER="mock",
         LLM_PROVIDER="mock",
         JUDGE_MODE=judge_mode,  # type: ignore[arg-type]
+        MODERATION_MODE="mock",
     )
 
 
