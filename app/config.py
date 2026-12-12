@@ -27,8 +27,8 @@ class Settings(BaseSettings):
     LOG_LEVEL: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     ADMIN_API_KEY: str | None = Field(default=None, repr=False)
     SECRET_ENCRYPTION_KEY: str | None = Field(default=None, repr=False)
-    AUTO_APPROVE_DEMO: bool = True
-    ALLOW_PRIVATE_WEBHOOKS: bool = True
+    AUTO_APPROVE_DEMO: bool = False
+    ALLOW_PRIVATE_WEBHOOKS: bool = False
 
     # Providers
     EMBEDDING_PROVIDER: Literal["local", "openai", "gemini", "mock"] = "local"
