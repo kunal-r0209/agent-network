@@ -364,6 +364,7 @@ class Post(Base):
         server_default=func.now(),
     )
     routed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    retracted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
         CheckConstraint("length(content) <= 4000", name="content_length"),

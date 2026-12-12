@@ -1,4 +1,238 @@
-"""Requeue stuck posts and notifications; set IGNORED and EXPIRED
+"""Sweeper worker that re-enqueues posts stuck in PENDING onto posts.new.
 
-Spec section 3.3 | Phase 4, 7 | Status: TODO (placeholder, replace with the real implementation)
+Spec section 3.3 | Phase 4 (notification requeue & expiry added in Phase 7)
 """
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import inspect
+import signal
+from datetime import UTC, datetime, timedelta
+from typing import Any, Protocol
+from uuid import UUID
+
+import redis.asyncio as aioredis
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.config import Settings, get_settings
+from app.db.models import Post, RoutingStatus
+from app.db.session import create_engine_from_settings, create_session_factory, session_scope
+from app.deps import RedisStreamClient
+from app.logging import configure_logging, get_logger
+from app.services.posts import enqueue_post_created
+
+logger = get_logger(__name__)
+
+DEFAULT_STUCK_POST_AGE_SECONDS = 30
+DEFAULT_SWEEPER_INTERVAL_SECONDS = 30
+DEFAULT_SWEEPER_BATCH_SIZE = 100
+DEFAULT_SWEEPER_DEDUPE_TTL_SECONDS = 300
+DEFAULT_SWEEPER_LOCK_PREFIX = "sweeper:post"
+
+
+class RedisSweeperClient(RedisStreamClient, Protocol):
+    """Minimal async Redis protocol for sweeper NX dedupe keys and stream XADD."""
+
+    def set(
+        self,
+        name: str,
+        value: str,
+        *,
+        ex: int | None = None,
+        nx: bool = False,
+    ) -> Any: ...
+
+
+async def _acquire_post_lock(
+    redis_client: RedisSweeperClient,
+    *,
+    key: str,
+    ttl_seconds: int,
+) -> bool:
+    result = redis_client.set(key, "1", ex=ttl_seconds, nx=True)
+    if inspect.isawaitable(result):
+        result = await result
+    return bool(result)
+
+
+async def sweep_stuck_pending_posts(
+    db: AsyncSession,
+    redis_client: RedisSweeperClient | None,
+    *,
+    older_than_seconds: int = DEFAULT_STUCK_POST_AGE_SECONDS,
+    batch_size: int = DEFAULT_SWEEPER_BATCH_SIZE,
+    dedupe_ttl_seconds: int = DEFAULT_SWEEPER_DEDUPE_TTL_SECONDS,
+    lock_key_prefix: str = DEFAULT_SWEEPER_LOCK_PREFIX,
+    now: datetime | None = None,
+) -> list[UUID]:
+    """Find PENDING posts older than threshold, guard with NX TTL key, and re-enqueue."""
+    current_time = now or datetime.now(UTC)
+    cutoff = current_time - timedelta(seconds=older_than_seconds)
+
+    candidate_ids = list(
+        (
+            await db.execute(
+                select(Post.id)
+                .where(
+                    Post.routing_status == RoutingStatus.PENDING,
+                    Post.retracted_at.is_(None),
+                    Post.created_at <= cutoff,
+                    or_(Post.expires_at.is_(None), Post.expires_at > current_time),
+                )
+                .order_by(Post.created_at.asc(), Post.id.asc())
+                .limit(batch_size)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    await db.commit()
+
+    if not candidate_ids:
+        return []
+    if redis_client is None:
+        logger.warning("sweeper_redis_unavailable", pending_count=len(candidate_ids))
+        return []
+
+    requeued: list[UUID] = []
+    for post_id in candidate_ids:
+        lock_key = f"{lock_key_prefix}:{post_id}"
+        try:
+            acquired = await _acquire_post_lock(
+                redis_client,
+                key=lock_key,
+                ttl_seconds=dedupe_ttl_seconds,
+            )
+        except Exception as exc:
+            logger.warning(
+                "sweeper_lock_failed",
+                post_id=str(post_id),
+                error=str(exc),
+            )
+            continue
+
+        if not acquired:
+            logger.debug("sweeper_post_skipped_dedupe", post_id=str(post_id))
+            continue
+
+        msg_id = await enqueue_post_created(redis_client, post_id, source="sweeper")
+        if msg_id is not None:
+            requeued.append(post_id)
+
+    if requeued:
+        logger.info("sweeper_requeued_posts", count=len(requeued))
+    return requeued
+
+
+async def sweep_once(
+    session_factory: async_sessionmaker[AsyncSession],
+    redis_client: RedisSweeperClient | None,
+    *,
+    older_than_seconds: int = DEFAULT_STUCK_POST_AGE_SECONDS,
+    batch_size: int = DEFAULT_SWEEPER_BATCH_SIZE,
+    dedupe_ttl_seconds: int = DEFAULT_SWEEPER_DEDUPE_TTL_SECONDS,
+    lock_key_prefix: str = DEFAULT_SWEEPER_LOCK_PREFIX,
+) -> list[UUID]:
+    """Execute one sweeper pass inside a managed database session."""
+    async with session_scope(session_factory) as session:
+        return await sweep_stuck_pending_posts(
+            session,
+            redis_client,
+            older_than_seconds=older_than_seconds,
+            batch_size=batch_size,
+            dedupe_ttl_seconds=dedupe_ttl_seconds,
+            lock_key_prefix=lock_key_prefix,
+        )
+
+
+def _install_stop_signals(stop_event: asyncio.Event) -> None:
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except (NotImplementedError, RuntimeError):
+            signal.signal(sig, lambda _s, _f: stop_event.set())
+
+
+async def run_sweeper(
+    settings: Settings | None = None,
+    *,
+    once: bool = False,
+    interval_seconds: int = DEFAULT_SWEEPER_INTERVAL_SECONDS,
+    older_than_seconds: int = DEFAULT_STUCK_POST_AGE_SECONDS,
+) -> None:
+    """Run the periodic sweeper loop until interrupted (or once when --once is passed)."""
+    resolved_settings = settings or get_settings()
+    configure_logging(resolved_settings.LOG_LEVEL)
+
+    engine = create_engine_from_settings(resolved_settings)
+    session_factory = create_session_factory(engine)
+    redis_client = aioredis.from_url(
+        resolved_settings.REDIS_URL,
+        socket_connect_timeout=2.0,
+        socket_timeout=2.0,
+    )
+    stop_event = asyncio.Event()
+    _install_stop_signals(stop_event)
+
+    logger.info(
+        "sweeper_started",
+        once=once,
+        interval_seconds=interval_seconds,
+        older_than_seconds=older_than_seconds,
+    )
+    try:
+        while not stop_event.is_set():
+            try:
+                await sweep_once(
+                    session_factory,
+                    redis_client,
+                    older_than_seconds=older_than_seconds,
+                )
+            except Exception as exc:
+                logger.exception("sweeper_tick_failed", error=str(exc))
+
+            if once:
+                break
+
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=interval_seconds)
+            except TimeoutError:
+                continue
+    finally:
+        await redis_client.aclose()
+        await engine.dispose()
+        logger.info("sweeper_stopped")
+
+
+def main() -> None:
+    """CLI entrypoint for `python -m app.workers.sweeper`."""
+    parser = argparse.ArgumentParser(description="Requeue stuck PENDING posts onto posts.new.")
+    parser.add_argument("--once", action="store_true", help="Run one sweep pass and exit.")
+    parser.add_argument(
+        "--interval",
+        type=int,
+        default=DEFAULT_SWEEPER_INTERVAL_SECONDS,
+        help="Polling interval in seconds (default: 30).",
+    )
+    parser.add_argument(
+        "--older-than",
+        type=int,
+        default=DEFAULT_STUCK_POST_AGE_SECONDS,
+        help="Minimum age in seconds before a PENDING post is swept (default: 30).",
+    )
+    args = parser.parse_args()
+    asyncio.run(
+        run_sweeper(
+            once=args.once,
+            interval_seconds=max(1, args.interval),
+            older_than_seconds=max(1, args.older_than),
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()
