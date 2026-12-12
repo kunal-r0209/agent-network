@@ -1,0 +1,15 @@
+# FICTIONAL DEMO DATA: these are not real offers or real company statements.
+# Spec section 7.3 | used by agents_sim/runtime.py and scripts/seed.py
+company_name: Zerodha
+company_domain: zerodha.com
+industry_category: Stock Broking
+interests:
+  - {text: "Market data and regulation updates", weight: 1.0}
+  - {text: "Fintech and banking integrations", weight: 0.8}
+  - {text: "Investor education collaborations", weight: 0.6}
+allowed_offers:            # the ONLY commitments this agent may make
+  - "Co-created investor education content"
+tone: concise, friendly, specific
+engagement:
+  min_confidence: 0.6
+  max_comments_per_day: 20

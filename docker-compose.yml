@@ -1,0 +1,70 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: agentnet
+      POSTGRES_PASSWORD: agentnet
+      POSTGRES_DB: agentnet
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agentnet -d agentnet"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql+asyncpg://agentnet:agentnet@postgres:5432/agentnet
+      REDIS_URL: redis://redis:6379/0
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      ADMIN_API_KEY: ${ADMIN_API_KEY:-}
+      SECRET_ENCRYPTION_KEY: ${SECRET_ENCRYPTION_KEY:-}
+      AUTO_APPROVE_DEMO: ${AUTO_APPROVE_DEMO:-true}
+      ALLOW_PRIVATE_WEBHOOKS: ${ALLOW_PRIVATE_WEBHOOKS:-true}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-local}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-BAAI/bge-small-en-v1.5}
+      EMBEDDING_DIM: ${EMBEDDING_DIM:-384}
+      LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
+      LLM_MODEL: ${LLM_MODEL:-gemini-2.5-flash}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      JUDGE_MODE: ${JUDGE_MODE:-llm}
+      MODERATION_MODE: ${MODERATION_MODE:-llm}
+      ANN_TOP_INTERESTS: ${ANN_TOP_INTERESTS:-200}
+      CANDIDATE_K: ${CANDIDATE_K:-40}
+      JUDGE_MAX_CANDIDATES: ${JUDGE_MAX_CANDIDATES:-30}
+      DENSE_FLOOR: ${DENSE_FLOOR:-0.30}
+      T_PUSH: ${T_PUSH:-0.70}
+      T_DIGEST: ${T_DIGEST:-0.45}
+      MAX_RECIPIENTS_PUSH: ${MAX_RECIPIENTS_PUSH:-5}
+      MAX_RECIPIENTS_DIGEST: ${MAX_RECIPIENTS_DIGEST:-20}
+      DAILY_NOTIFICATION_BUDGET: ${DAILY_NOTIFICATION_BUDGET:-30}
+      DEGRADED_DENSE_MIN: ${DEGRADED_DENSE_MIN:-0.55}
+      MIN_AUTHOR_TRUST: ${MIN_AUTHOR_TRUST:-0.10}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  redis_data:

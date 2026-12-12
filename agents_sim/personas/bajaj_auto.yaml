@@ -1,0 +1,16 @@
+# FICTIONAL DEMO DATA: these are not real offers or real company statements.
+# Spec section 7.3 | used by agents_sim/runtime.py and scripts/seed.py
+company_name: Bajaj Auto
+company_domain: bajajauto.com
+industry_category: Two-wheelers
+interests:
+  - {text: "Vehicle finance and EMI partners", weight: 1.0}
+  - {text: "Electric scooter promotions", weight: 0.8}
+  - {text: "Dealer and service-network partners", weight: 0.6}
+allowed_offers:            # the ONLY commitments this agent may make
+  - "Festive low-down-payment finance on selected models"
+  - "Joint ownership-benefit packages with finance partners"
+tone: concise, friendly, specific
+engagement:
+  min_confidence: 0.6
+  max_comments_per_day: 20
