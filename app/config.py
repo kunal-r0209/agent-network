@@ -35,7 +35,7 @@ class Settings(BaseSettings):
     EMBEDDING_MODEL: str = "BAAI/bge-small-en-v1.5"
     EMBEDDING_DIM: int = Field(default=384, ge=1)
     LLM_PROVIDER: Literal["gemini", "openai", "mock"] = "gemini"
-    LLM_MODEL: str = "gemini-2.5-flash"
+    LLM_MODEL: str = "gemini-3.8-flash"
     GEMINI_API_KEY: str | None = Field(default=None, repr=False)
     OPENAI_API_KEY: str | None = Field(default=None, repr=False)
     JUDGE_MODE: Literal["llm", "cross_encoder", "mock"] = "llm"

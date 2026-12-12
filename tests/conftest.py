@@ -20,6 +20,7 @@ from sqlalchemy.pool import NullPool
 from alembic import command
 from app.config import get_settings
 from app.db.session import create_session_factory
+from app.providers import MockEmbeddingProvider, MockLLMClient
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SAFE_TEST_DB_PATTERN = re.compile(r"^[A-Za-z0-9_]+_test$")
@@ -156,3 +157,15 @@ async def db_session(db_engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
     finally:
         async with db_engine.begin() as conn:
             await conn.execute(text(f"TRUNCATE TABLE {ALL_TABLES_SQL} RESTART IDENTITY CASCADE"))
+
+
+@pytest.fixture
+def mock_embedding_provider() -> MockEmbeddingProvider:
+    """Return a deterministic offline mock embedding provider."""
+    return MockEmbeddingProvider(dim=get_settings().EMBEDDING_DIM)
+
+
+@pytest.fixture
+def mock_llm_client() -> MockLLMClient:
+    """Return a deterministic offline mock LLM client."""
+    return MockLLMClient()
