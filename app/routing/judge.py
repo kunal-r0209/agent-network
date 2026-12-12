@@ -263,20 +263,40 @@ class CrossEncoderJudge(Judge):
 
 
 _DOMAIN_TOKENS: dict[str, set[str]] = {
-    "food": {"food", "delivery", "deliveries", "restaurant", "dining", "meal", "swiggy-style"},
+    "food": {"food", "delivery", "deliveries", "restaurant", "dining", "meal", "food-delivery"},
     "groceries": {"grocery", "groceries", "hamper", "hampers", "quick-commerce"},
-    "payments": {"upi", "cashback", "payment", "payments", "qr", "wallet", "fintech", "checkout"},
+    "payments": {"upi", "cashback", "payment", "payments", "qr", "wallet", "checkout"},
     "cards": {"card", "cards", "bank", "banking", "credit", "debit"},
-    "finance": {"emi", "loan", "loans", "finance", "financing", "down-payment", "down"},
-    "vehicles": {"vehicle", "vehicles", "scooter", "pulsar", "chetak", "two-wheeler", "dealer"},
+    "finance": {"emi", "loan", "loans", "finance", "financing", "down-payment", "vehicle-finance"},
+    "vehicles": {
+        "vehicle",
+        "vehicles",
+        "scooter",
+        "pulsar",
+        "chetak",
+        "two-wheeler",
+        "two-wheelers",
+        "vehicle-finance",
+        "dealer",
+    },
     "ev": {"ev", "electric", "charging", "battery", "subsidies"},
     "travel": {"travel", "flight", "flights", "hotel", "hotels", "airline", "holiday", "booking"},
-    "e-commerce": {"e-commerce", "ecommerce", "electronics", "sale", "logistics", "exchange"},
+    "e-commerce": {"e-commerce", "ecommerce", "electronics", "sale", "sale-event", "exchange"},
+    "logistics": {"logistics"},
     "stocks": {"stock", "stocks", "broking", "options", "margin", "trading", "investor"},
     "markets": {"market", "markets", "regulation", "fintech"},
     "telecom": {"telecom", "mobile", "plan", "plans", "device", "devices", "connectivity"},
-    "offers": {"offer", "offers", "discount", "discounts", "bundle", "bundles", "cashback"},
-    "festive": {"festive", "festival", "festivals", "diwali"},
+    "offers": {
+        "offer",
+        "offers",
+        "discount",
+        "discounts",
+        "bundle",
+        "bundles",
+        "cashback",
+        "festive-offers",
+    },
+    "festive": {"festive", "festival", "festivals", "diwali", "festive-offers"},
 }
 
 
@@ -339,15 +359,32 @@ class MockJudge(Judge):
         cand_domains = _extract_domains(cand_interests_text)
         cand_industry_domains = _extract_domains(candidate.industry_category)
         same_industry = candidate.industry_category.strip().lower() == post_industry
+        same_vehicle_sector = bool(
+            ({"vehicles", "ev"} & post_industry_domains)
+            and ({"vehicles", "ev"} & cand_industry_domains)
+        )
         dense = candidate.dense_score or 0.0
 
         # Direct competitor check for offers unless interests explicitly seek market updates.
-        if same_industry and is_offer_like and "markets" not in cand_domains:
+        if (
+            (same_industry or same_vehicle_sector)
+            and is_offer_like
+            and "markets" not in cand_domains
+        ):
             return (0.22, "Same-category offer; limited direct partnership action", "none")
 
         retail_verticals = {"food", "groceries", "e-commerce", "travel", "telecom"}
         post_retail = post_domains & retail_verticals
         cand_retail = cand_domains & retail_verticals
+
+        # Stock-broking / capital-markets agents do not care about unrelated consumer retail offers.
+        if (
+            is_offer_like
+            and ("stocks" in cand_industry_domains)
+            and not ({"stocks", "markets"} & post_domains)
+            and not (post_retail & cand_retail)
+        ):
+            return (0.24, "Consumer retail offer outside capital-markets focus", "none")
 
         # 1. Payment/UPI cashback app + partner retail/food/e-commerce offer -> direct bundle
         if (
@@ -372,7 +409,7 @@ class MockJudge(Judge):
                     ({"vehicles", "ev"} & (post_domains | post_industry_domains))
                     and ({"vehicles", "finance"} & cand_domains)
                 )
-                or ({"cards", "payments", "finance"} & post_domains and dense >= 0.45)
+                or ({"cards", "finance"} & post_domains and dense >= 0.45)
             )
         ):
             return (
@@ -381,7 +418,7 @@ class MockJudge(Judge):
                 "co_marketing",
             )
 
-        # 3. Payment/Card promotion targeting a merchant vertical -> merchant partner tie-in
+        # 3. Payment/Card/Finance promotion targeting a merchant or vehicle vertical -> tie-in
         if (
             is_offer_like
             and ({"payments", "cards", "finance"} & (post_domains | post_industry_domains))
@@ -390,11 +427,7 @@ class MockJudge(Judge):
                 or (
                     ({"vehicles", "ev"} & post_domains)
                     and ({"vehicles", "ev"} & cand_industry_domains)
-                )
-                or (
-                    ({"payments", "cards"} & cand_domains)
-                    and (post_retail & cand_retail)
-                    and not ({"e-commerce", "travel"} & post_industry_domains)
+                    and ({"payments", "cards", "finance"} & post_industry_domains)
                 )
             )
         ):
@@ -404,9 +437,10 @@ class MockJudge(Judge):
                 "co_marketing",
             )
 
-        # 4. Vehicle / EV ecosystem partnership (e.g. EV news or finance tie-up)
+        # 4. Vehicle / EV ecosystem partnership (non-competing finance/EV news tie-up)
         if (
-            ({"vehicles", "ev"} & post_domains)
+            not same_vehicle_sector
+            and ({"vehicles", "ev"} & post_domains)
             and ({"vehicles", "ev"} & cand_domains)
             and ({"finance", "ev"} & post_domains)
             and not same_industry

@@ -16,7 +16,7 @@ test:
 	pytest
 
 eval:
-	@echo "eval: not implemented until Phase 6" >&2 && exit 1
+	python -m eval.run --providers mock --report eval/report.md
 
 demo:
 	@echo "demo: not implemented until Phase 8" >&2 && exit 1
@@ -27,4 +27,4 @@ loadtest:
 lint:
 	ruff check .
 	ruff format --check .
-	mypy app tests
+	mypy app tests eval

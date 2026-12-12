@@ -8,7 +8,7 @@ from __future__ import annotations
 import inspect
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 from uuid import UUID
@@ -104,6 +104,7 @@ class RoutingOutcome:
     dropped_count: int
     inserted_notification_ids: tuple[UUID, ...]
     push_notification_ids: tuple[UUID, ...]
+    stage_latencies_ms: dict[str, float] = field(default_factory=dict)
 
 
 async def enqueue_due_notifications(
@@ -383,21 +384,29 @@ async def route_post(
     """Execute the SPEC section 6 routing pipeline for a single post idempotently."""
     started = time.perf_counter()
     resolved_settings = settings or get_settings()
+    stage_latencies_ms: dict[str, float] = {}
 
     # Txn 1: Idempotent claim (PENDING -> ROUTING, skipping retracted posts)
+    claim_started = time.perf_counter()
     claimed = await claim_post_for_routing(session_factory, post_id)
+    stage_latencies_ms["claim"] = (time.perf_counter() - claim_started) * 1000.0
     if claimed is None:
         return None
 
     try:
         # [0] Moderation stub (pattern screen only in Phase 5)
+        mod_started = time.perf_counter()
         verdict = evaluate_post_moderation_stub(
             title=claimed.title,
             content=claimed.content,
             source_url=claimed.source_url,
         )
+        stage_latencies_ms["moderation"] = (time.perf_counter() - mod_started) * 1000.0
         if verdict != ModerationVerdict.SAFE:
+            persist_started = time.perf_counter()
             await _mark_post_moderation_blocked(session_factory, post_id)
+            stage_latencies_ms["persist"] = (time.perf_counter() - persist_started) * 1000.0
+            stage_latencies_ms["total"] = (time.perf_counter() - started) * 1000.0
             logger.info("post_routing_blocked_by_moderation", post_id=str(post_id))
             return RoutingOutcome(
                 post_id=post_id,
@@ -409,9 +418,11 @@ async def route_post(
                 dropped_count=0,
                 inserted_notification_ids=(),
                 push_notification_ids=(),
+                stage_latencies_ms=stage_latencies_ms,
             )
 
         # [1] Embed post outside any DB transaction
+        embed_started = time.perf_counter()
         resolved_embedder = embedding_provider or get_embedding_provider(
             resolved_settings,
             redis_client=redis_client,
@@ -442,8 +453,10 @@ async def route_post(
                 created_at=claimed.created_at,
                 retracted_at=claimed.retracted_at,
             )
+        stage_latencies_ms["embed"] = (time.perf_counter() - embed_started) * 1000.0
 
         # [2] Candidate generation + context load inside a short read-only transaction
+        cand_started = time.perf_counter()
         async with session_factory() as read_db:
             raw_candidates = await generate_candidates(
                 read_db,
@@ -451,14 +464,17 @@ async def route_post(
                 settings=resolved_settings,
             )
             await read_db.commit()
+        stage_latencies_ms["candidates"] = (time.perf_counter() - cand_started) * 1000.0
 
         # [3] Hard filters & rank truncation (in memory, no DB txn)
+        filter_started = time.perf_counter()
         kept, filtered_drops = apply_hard_filters(claimed, raw_candidates, resolved_settings)
         to_judge, overflow_drops = rank_and_limit_candidates(
             kept,
             candidate_k=resolved_settings.CANDIDATE_K,
             judge_max=resolved_settings.JUDGE_MAX_CANDIDATES,
         )
+        stage_latencies_ms["filters"] = (time.perf_counter() - filter_started) * 1000.0
 
         # [4] Judge outside any DB transaction
         resolved_judge = judge
@@ -474,11 +490,14 @@ async def route_post(
 
         route_mode: RouteMode = "normal"
         scored: list[ScoredCandidate]
+        judge_elapsed_s = 0.0
         if to_judge:
             judge_started = time.perf_counter()
             try:
                 judge_results = await resolved_judge.score(claimed, to_judge)
-                JUDGE_LATENCY_SECONDS.observe(time.perf_counter() - judge_started)
+                judge_elapsed_s = time.perf_counter() - judge_started
+                JUDGE_LATENCY_SECONDS.observe(judge_elapsed_s)
+                score_started = time.perf_counter()
                 scored = score_and_tier_normal(
                     claimed,
                     to_judge,
@@ -486,7 +505,8 @@ async def route_post(
                     resolved_settings,
                 )
             except JudgeUnavailable as exc:
-                JUDGE_LATENCY_SECONDS.observe(time.perf_counter() - judge_started)
+                judge_elapsed_s = time.perf_counter() - judge_started
+                JUDGE_LATENCY_SECONDS.observe(judge_elapsed_s)
                 route_mode = "degraded"
                 DEGRADED_ROUTES_TOTAL.inc()
                 logger.warning(
@@ -494,9 +514,12 @@ async def route_post(
                     post_id=str(post_id),
                     reason=str(exc),
                 )
+                score_started = time.perf_counter()
                 scored = score_and_tier_degraded(to_judge, resolved_settings)
         else:
+            score_started = time.perf_counter()
             scored = []
+        stage_latencies_ms["judge"] = judge_elapsed_s * 1000.0
 
         # [5] Read daily budgets from Redis and apply caps in order (outside DB txn)
         budget_store = DailyBudgetStore(redis_client)
@@ -516,8 +539,10 @@ async def route_post(
             *overflow_drops,
             *filtered_drops,
         ]
+        stage_latencies_ms["scoring_caps"] = (time.perf_counter() - score_started) * 1000.0
 
         # [6] Persist all decisions + notifications in one transaction
+        persist_started = time.perf_counter()
         persisted, inserted_notifs = await _persist_routing_results(
             session_factory,
             post=claimed,
@@ -534,14 +559,18 @@ async def route_post(
 
         push_ids = [notif_id for notif_id, _, tier in inserted_notifs if tier == DeliveryTier.PUSH]
         await enqueue_due_notifications(redis_client, push_ids, post_id=post_id)
+        stage_latencies_ms["persist"] = (time.perf_counter() - persist_started) * 1000.0
 
         push_count = sum(1 for item in capped if item.decision == RoutingDecisionType.PUSH)
         digest_count = sum(1 for item in capped if item.decision == RoutingDecisionType.DIGEST)
         dropped_count = len(all_decisions) - push_count - digest_count
 
+        total_elapsed_s = time.perf_counter() - started
+        stage_latencies_ms["total"] = total_elapsed_s * 1000.0
+
         CANDIDATES_PER_POST.observe(len(all_decisions))
         PUSH_PER_POST.observe(push_count)
-        ROUTE_LATENCY_SECONDS.observe(time.perf_counter() - started)
+        ROUTE_LATENCY_SECONDS.observe(total_elapsed_s)
 
         logger.info(
             "post_routed",
@@ -563,6 +592,7 @@ async def route_post(
             dropped_count=dropped_count,
             inserted_notification_ids=tuple(notif_id for notif_id, _, _ in inserted_notifs),
             push_notification_ids=tuple(push_ids),
+            stage_latencies_ms=stage_latencies_ms,
         )
     except Exception:
         await _release_claimed_post(session_factory, post_id)
