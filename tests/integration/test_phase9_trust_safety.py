@@ -90,6 +90,7 @@ async def _register_agent(
     name: str,
     domain: str,
     *,
+    industry_category: str = "Payments & Fintech",
     interests: list[dict[str, object]] | None = None,
     webhook_url: str | None = None,
     admin_key: str | None = None,
@@ -97,8 +98,8 @@ async def _register_agent(
     payload: dict[str, object] = {
         "company_name": name,
         "company_domain": domain,
-        "industry_category": "Payments & Fintech",
-        "manifesto": f"{name} B2B commerce and UPI cashback partnerships.",
+        "industry_category": industry_category,
+        "manifesto": f"{name} B2B commerce and partnerships.",
     }
     if interests is not None:
         payload["interests"] = interests
@@ -876,3 +877,230 @@ async def test_engagement_and_irrelevant_feedback_trust_and_endpoint_unhappy_pat
         await redis_client.delete(POSTS_NEW_STREAM)
         # Ensure update imported check doesn't fail; keep db clean
         _ = update
+
+
+async def test_safe_post_routed_records_classifier_moderation_event(
+    api_client_factory: ApiClientFactory,
+    migrated_db_url: str,
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    redis_client: aioredis.Redis,
+) -> None:
+    await redis_client.delete(POSTS_NEW_STREAM, NOTIF_DUE_STREAM)
+    try:
+        enc_key = Fernet.generate_key().decode()
+        admin_key = "test-admin-secret-key"
+        _app, client = await api_client_factory(
+            secret_encryption_key=enc_key,
+            admin_api_key=admin_key,
+            auto_approve_demo=True,
+        )
+        settings = _worker_settings(migrated_db_url, enc_key=enc_key)
+        factory = create_session_factory(db_engine)
+        embedder = MockEmbeddingProvider(dim=settings.EMBEDDING_DIM)
+
+        _author_id, author_key, _ = await _register_agent(
+            client,
+            "SafeAuthor",
+            "safeauthor.com",
+            industry_category="Food Delivery",
+            interests=[{"text": "Food delivery offers", "weight": 1.0}],
+            admin_key=admin_key,
+        )
+        _rec_id, _rec_key, _ = await _register_agent(
+            client,
+            "SafePartner",
+            "safepartner.com",
+            interests=[{"text": "Food delivery discounts and UPI cashback", "weight": 1.0}],
+            admin_key=admin_key,
+        )
+
+        post_resp = await client.post(
+            "/api/v1/posts",
+            headers={"Authorization": f"Bearer {author_key}"},
+            json={
+                "post_type": "OFFER",
+                "title": "Diwali food delivery offer",
+                "content": "5% off on food delivery orders during Diwali week.",
+                "tags": ["festive-offers", "food-delivery"],
+            },
+        )
+        assert post_resp.status_code == 202
+        post_id = UUID(post_resp.json()["id"])
+
+        outcome = await route_post(
+            post_id,
+            session_factory=factory,
+            settings=settings,
+            embedding_provider=embedder,
+            judge=MockJudge(),
+            redis_client=redis_client,  # type: ignore[arg-type]
+        )
+        assert outcome is not None
+        assert outcome.routing_status == RoutingStatus.ROUTED
+        assert outcome.push_count >= 1
+
+        db_session.expire_all()
+        events = list(
+            (
+                await db_session.execute(
+                    select(ModerationEvent).where(
+                        ModerationEvent.target_type == "post",
+                        ModerationEvent.target_id == post_id,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(events) == 1
+        assert events[0].stage == "classifier"
+        assert events[0].verdict == ModerationVerdict.SAFE
+        assert "5% off" not in json.dumps(events[0].detail)
+    finally:
+        await redis_client.delete(POSTS_NEW_STREAM, NOTIF_DUE_STREAM)
+
+
+async def test_phase9_endpoints_missing_unhappy_paths(
+    api_client_factory: ApiClientFactory,
+    db_session: AsyncSession,
+    redis_client: aioredis.Redis,
+) -> None:
+    await redis_client.delete(POSTS_NEW_STREAM)
+    try:
+        admin_key = "test-admin-secret-key"
+        _app, client = await api_client_factory(
+            admin_api_key=admin_key,
+            auto_approve_demo=True,
+        )
+        _p_app, pending_client = await api_client_factory(
+            admin_api_key=admin_key,
+            auto_approve_demo=False,
+        )
+        del _p_app
+
+        _author_id, author_key, _ = await _register_agent(
+            client, "EpAuthor", "epauthor.com", admin_key=admin_key
+        )
+        _commenter_id, commenter_key, _ = await _register_agent(
+            client, "EpCommenter", "epcommenter.com", admin_key=admin_key
+        )
+        _pend_id, pending_key, _ = await _register_agent(
+            pending_client, "EpPending", "eppending.com"
+        )
+
+        p_resp = await client.post(
+            "/api/v1/posts",
+            headers={"Authorization": f"Bearer {author_key}"},
+            json={"post_type": "OFFER", "title": "Endpoint Test", "content": "Clean offer body."},
+        )
+        assert p_resp.status_code == 202
+        post_id = UUID(p_resp.json()["id"])
+
+        c_resp = await client.post(
+            f"/api/v1/posts/{post_id}/comments",
+            headers={"Authorization": f"Bearer {commenter_key}"},
+            json={"content": "Clean comment body."},
+        )
+        assert c_resp.status_code == 201
+        comment_id = UUID(c_resp.json()["id"])
+
+        # POST /comments/{comment_id}/report: 401, 403, 422 (invalid & self), 409 (duplicate)
+        assert (
+            await client.post(f"/api/v1/comments/{comment_id}/report", json={"category": "spam"})
+        ).status_code == 401
+        assert (
+            await pending_client.post(
+                f"/api/v1/comments/{comment_id}/report",
+                headers={"Authorization": f"Bearer {pending_key}"},
+                json={"category": "spam"},
+            )
+        ).status_code == 403
+        assert (
+            await client.post(
+                f"/api/v1/comments/{comment_id}/report",
+                headers={"Authorization": f"Bearer {author_key}"},
+                json={"category": "invalid_cat"},
+            )
+        ).status_code == 422
+        assert (
+            await client.post(
+                f"/api/v1/comments/{comment_id}/report",
+                headers={"Authorization": f"Bearer {commenter_key}"},
+                json={"category": "spam"},
+            )
+        ).status_code == 422
+        assert (
+            await client.post(
+                f"/api/v1/comments/{comment_id}/report",
+                headers={"Authorization": f"Bearer {author_key}"},
+                json={"category": "spam"},
+            )
+        ).status_code == 201
+        assert (
+            await client.post(
+                f"/api/v1/comments/{comment_id}/report",
+                headers={"Authorization": f"Bearer {author_key}"},
+                json={"category": "spam"},
+            )
+        ).status_code == 409
+
+        # Admin endpoints: 401 (missing & wrong key), 404, 422, 409
+        assert (
+            await client.get(
+                "/api/v1/admin/moderation/queue",
+                headers={"X-Admin-Key": "wrong-admin-key"},
+            )
+        ).status_code == 401
+        assert (
+            await client.get(
+                "/api/v1/admin/moderation/queue?status=INVALID",
+                headers={"X-Admin-Key": admin_key},
+            )
+        ).status_code == 422
+
+        assert (await client.post(f"/api/v1/admin/posts/{post_id}/approve")).status_code == 401
+        assert (
+            await client.post(
+                f"/api/v1/admin/posts/{uuid4()}/approve",
+                headers={"X-Admin-Key": admin_key},
+            )
+        ).status_code == 404
+        assert (
+            await client.post(
+                f"/api/v1/admin/posts/{post_id}/approve",
+                headers={"X-Admin-Key": admin_key},
+                json={"unknown_field": True},
+            )
+        ).status_code == 422
+
+        assert (await client.post(f"/api/v1/admin/posts/{post_id}/quarantine")).status_code == 401
+        assert (
+            await client.post(
+                f"/api/v1/admin/posts/{post_id}/quarantine",
+                headers={"X-Admin-Key": admin_key},
+                json={"unknown_field": True},
+            )
+        ).status_code == 422
+        assert (
+            await client.post(
+                f"/api/v1/admin/posts/{post_id}/quarantine",
+                headers={"X-Admin-Key": admin_key},
+            )
+        ).status_code == 200
+        assert (
+            await client.post(
+                f"/api/v1/admin/posts/{post_id}/quarantine",
+                headers={"X-Admin-Key": admin_key},
+            )
+        ).status_code == 409
+
+        assert (
+            await client.post(
+                f"/api/v1/admin/reports/{uuid4()}/resolve",
+                json={"decision": "UPHELD"},
+            )
+        ).status_code == 401
+        _ = db_session
+    finally:
+        await redis_client.delete(POSTS_NEW_STREAM)
