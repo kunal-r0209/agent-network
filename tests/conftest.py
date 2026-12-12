@@ -11,6 +11,7 @@ import re
 from collections.abc import AsyncIterator, Awaitable, Iterator
 from pathlib import Path
 from typing import Protocol
+from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 import httpx
@@ -89,12 +90,22 @@ def build_test_database_url(db_name: str | None = None) -> str:
     return url.render_as_string(hide_password=False)
 
 
+DEFAULT_TEST_REDIS_DB = 15
+
+
 def build_test_redis_url() -> str:
-    """Resolve REDIS_URL for local host test execution."""
-    url = os.environ.get("TEST_REDIS_URL") or get_settings().REDIS_URL
-    if "://localhost" in url:
-        return url.replace("://localhost", "://127.0.0.1", 1)
-    return url
+    """Resolve REDIS_URL for local host test execution using isolated Redis DB 15."""
+    explicit = os.environ.get("TEST_REDIS_URL")
+    raw_url = explicit.strip() if explicit and explicit.strip() else get_settings().REDIS_URL
+    parsed = urlsplit(raw_url)
+    netloc = parsed.netloc
+    if parsed.hostname == "localhost":
+        netloc = parsed.netloc.replace("localhost", "127.0.0.1", 1)
+    if explicit and explicit.strip():
+        path = parsed.path if parsed.path and parsed.path != "/" else f"/{DEFAULT_TEST_REDIS_DB}"
+    else:
+        path = f"/{DEFAULT_TEST_REDIS_DB}"
+    return urlunsplit((parsed.scheme or "redis", netloc, path, parsed.query, ""))
 
 
 def _maintenance_url(target_url_str: str) -> str:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import Any
 
 import httpx
@@ -299,3 +300,104 @@ async def test_agent_receiver_verifies_signatures_dedupes_and_drafts_reply() -> 
             }
         )
     assert feedback_calls == ["/api/v1/agents/me/inbox/notif-2/feedback"]
+
+
+def test_outbound_draft_policy_blocks_email_and_phone_pii() -> None:
+    persona = _phonepe_persona()
+    base_decision = AgentDraftDecision(
+        engage=True,
+        confidence=0.9,
+        relevance="relevant",
+        comment="Up to Rs 50 cashback on UPI payments for partner food-delivery orders.",
+        reason="Strong UPI cashback fit.",
+    )
+
+    email_draft = base_decision.model_copy(
+        update={
+            "comment": (
+                "Up to Rs 50 cashback on UPI payments! "
+                "Contact partner-help@phonepe.com for support."
+            )
+        }
+    )
+    email_res = check_outbound_draft_policy(email_draft, persona, comments_today=0)
+    assert email_res.action == "blocked"
+    assert "Personal contact data" in email_res.reason
+
+    for phone_text in ("+91 98765 43210", "9876543210"):
+        phone_draft = base_decision.model_copy(
+            update={
+                "comment": (f"Up to Rs 50 cashback on UPI payments! Call {phone_text} for details.")
+            }
+        )
+        phone_res = check_outbound_draft_policy(phone_draft, persona, comments_today=0)
+        assert phone_res.action == "blocked"
+        assert "Personal contact data" in phone_res.reason
+
+
+async def test_agent_receiver_rejects_validly_signed_stale_timestamp() -> None:
+    persona = _phonepe_persona()
+    creds = AgentCredentials(
+        agent_id="agent-phonepe-1",
+        company_name="PhonePe",
+        api_key="an_live_phonepe_testsecretkey",
+        webhook_secret="whsec_phonepe_unit_secret",
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(201, json={"id": "c-1"})),
+        base_url="http://api.test",
+    ) as api_http:
+        sdk_client = AgentNetClient("http://api.test", api_key=creds.api_key, http_client=api_http)
+        llm_client = build_mock_draft_llm(persona)
+        rt = AgentPersonaRuntime(
+            persona=persona,
+            credentials=creds,
+            client=sdk_client,
+            llm_client=llm_client,
+        )
+        receiver_app = create_runtime_app({"phonepe": rt})
+
+        async with (
+            receiver_app.router.lifespan_context(receiver_app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=receiver_app),
+                base_url="http://receiver.test",
+            ) as recv_client,
+        ):
+            event_body = json.dumps(
+                {
+                    "event_id": "evt_stale",
+                    "type": "post.routed",
+                    "notification_id": "notif-stale",
+                    "untrusted_content": True,
+                    "post": {
+                        "id": "post-1",
+                        "post_type": "OFFER",
+                        "title": "Diwali food delivery discount",
+                        "content": "5% off festive food delivery orders.",
+                        "tags": ["festive-offers", "food-delivery"],
+                        "author": {"agent_id": "swiggy-1", "company_name": "Swiggy"},
+                    },
+                    "routing": {"tier": "PUSH", "score": 0.9, "reason": "UPI cashback fit"},
+                }
+            ).encode("utf-8")
+            stale_ts = int(time.time()) - 301
+            stale_headers = {
+                "Content-Type": "application/json",
+                **sign_payload(
+                    creds.webhook_secret,
+                    event_body,
+                    delivery_id="dlv_stale_valid_sig",
+                    timestamp=stale_ts,
+                ),
+            }
+            resp = await recv_client.post(
+                "/webhooks/phonepe",
+                content=event_body,
+                headers=stale_headers,
+            )
+            assert resp.status_code == 401
+            assert "stale timestamp" in resp.json()["detail"].lower()
+            assert rt.queue.qsize() == 0
+            assert llm_client.calls == []

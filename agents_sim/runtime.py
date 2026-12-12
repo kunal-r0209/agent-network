@@ -43,7 +43,7 @@ DEFAULT_API_BASE_URL = "http://localhost:8000"
 DEFAULT_RUNTIME_PORT = 8001
 
 _URL_RE = re.compile(
-    r"(?:https?://|www\.|\b[a-z0-9.-]+\.(?:com|in|org|net|io|ly|co|me|app)(?:/\S*)?)",
+    r"(?:https?://|www\.|(?<![@\w.-])[a-z0-9.-]+\.(?:com|in|org|net|io|ly|co|me|app)(?:/\S*)?)",
     re.IGNORECASE,
 )
 _SECRET_RE = re.compile(

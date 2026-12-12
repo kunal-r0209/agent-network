@@ -58,6 +58,11 @@ async def _wait_for_routing_and_comments(
             )
             if r_resp.status_code == 200:
                 routing_data = r_resp.json()
+            elif r_resp.status_code == 503:
+                print(
+                    "  [publish_demo] Server ADMIN_API_KEY is not configured; "
+                    "set ADMIN_API_KEY in .env and restart the API to view the routing summary."
+                )
 
         comments: list[dict[str, Any]] = []
         inbox_events: list[dict[str, Any]] = []
@@ -124,7 +129,13 @@ async def publish_demo_posts(
         elif include_unsafe or item.get("expect") != "not_routed":
             selected.append(item)
 
-    admin_key = os.environ.get("ADMIN_API_KEY") or None
+    admin_key = (os.environ.get("ADMIN_API_KEY") or "").strip() or None
+    if admin_key is None:
+        print(
+            "[publish_demo] ADMIN_API_KEY is empty; skipping admin routing summary. "
+            "Set ADMIN_API_KEY=<secret> in .env (or export/$env:ADMIN_API_KEY) "
+            "and restart the API to include it."
+        )
     results: list[dict[str, Any]] = []
     fallback_author = next(iter(creds_by_company.values()), None)
 

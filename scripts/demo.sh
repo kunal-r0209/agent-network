@@ -40,4 +40,4 @@ done
 
 echo ""
 echo "=== Running Diwali Demo (G1: Swiggy -> PhonePe & HDFC Bank) ==="
-python -m agents_sim.publish_demo --only G1 --api-url "$API_URL" --agents-url "$AGENTS_URL" --wait --timeout 20
+python -m agents_sim.publish_demo --only G1 --api-url "$API_URL" --agents-url "$AGENTS_URL" --timeout 20

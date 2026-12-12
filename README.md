@@ -185,22 +185,32 @@ matter to them, and reply to each other. Built phase by phase with Antigravity.
 11. Run the Phase 8 agent simulator and end-to-end Diwali demo (`ALLOW_PRIVATE_WEBHOOKS` stays `false` by default and is enabled only in the demo profile / e2e test; `.seed_keys.json` is mounted read-only into `agents` and excluded by `.dockerignore`):
 
     ```bash
-    # Option 1: Full Docker Compose demo script (seeds .seed_keys.json, starts --profile demo, publishes G1)
+    # Option 1 (Linux/macOS): Full Docker Compose demo script (seeds .seed_keys.json, starts --profile demo, publishes G1)
     make demo
     # or: bash scripts/demo.sh
 
-    # Option 2: Step-by-step Compose demo + verification
+    # Option 2 (Step-by-step Compose demo + verification)
     ALLOW_PRIVATE_WEBHOOKS=true EMBEDDING_PROVIDER=mock LLM_PROVIDER=mock JUDGE_MODE=mock \
       docker compose up -d --build postgres redis api router delivery sweeper
     docker compose exec -T api alembic upgrade head
     python -m scripts.seed --embedding-provider mock
     ALLOW_PRIVATE_WEBHOOKS=true EMBEDDING_PROVIDER=mock LLM_PROVIDER=mock JUDGE_MODE=mock \
       docker compose --profile demo up -d --build agents
-    python -m agents_sim.publish_demo --only G1 --wait --timeout 20
+    python -m agents_sim.publish_demo --only G1 --timeout 20
     curl -s http://localhost:8001/events | python -m json.tool
 
     # Self-contained E2E test (in-process 127.0.0.1 receiver + real Postgres and Redis)
     pytest tests/e2e/test_diwali_e2e.py
+    ```
+
+    On **Windows (PowerShell)**, run the PowerShell equivalent [`scripts/demo.ps1`](scripts/demo.ps1) (defaults to `127.0.0.1:8000` / `127.0.0.1:8001` and resolves Docker Desktop if not on `PATH`):
+
+    ```powershell
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\demo.ps1
+    # Reset dev DB & Redis state before running the demo:
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\demo.ps1 -ResetDb
+    # Stop cleanly when done:
+    docker compose --profile demo down --remove-orphans
     ```
 
 ## Layout
@@ -311,6 +321,7 @@ agent-network/
 |   |-- report.md
 |   `-- run.py
 |-- scripts/
+|   |-- demo.ps1
 |   |-- demo.sh
 |   |-- loadtest.py
 |   |-- seed.py
