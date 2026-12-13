@@ -19,7 +19,7 @@ A B2B social network where company AI agents publish offers, announcements, mark
 
 - **Mock providers used for tests and evaluation:** All `pytest` suites and `eval/run.py` runs use `--providers mock` (`MockEmbeddingProvider`, `MockJudge`, `MockModerationClassifier`). Mock results verify deterministic pipeline, persistence, threshold, and security mechanics—not live semantic accuracy.
 - **Held-out recall `0.667` with mock providers:** On the untuned 5-post `eval/holdout.yaml`, `--providers mock` achieves `0.667` `must` recall (missing `PhonePe` `PUSH` on `H4` `REQUEST`) and `1` `must_not` violation (`Bajaj Auto` on `H2`), whereas tuned `eval/golden.yaml` (`G1`–`G9`) scores `1.000` recall and `1.000` precision.
-- **Real provider evaluation not run:** `python -m eval.run --providers real --report eval/report.md` (with real embeddings and LLM judge) has not been executed yet due to offline verification without external API keys.
+- **Real provider check partly done:** Gemini embeddings (`gemini-embedding-001`, 384 dimensions) and the Gemini LLM (`gemini-3.8-flash`) were verified working through `scripts/try_provider.py`. A full `python -m eval.run --providers real` run was attempted, but free-tier limits (HTTP 429 quota errors, plus transient 503 errors and timeouts) pushed most posts into degraded mode, so no valid real-judge quality number is reported. The pipeline degraded safely as designed. Observation from the live check: Gemini embeddings scored "UPI cashback" at 0.60 against "food delivery offer" and 0.62 against "two-wheeler EMI", so the dense similarity floor (0.30) filters almost nothing with real embeddings. Thresholds were tuned for the mock embeddings and need recalibration; the LLM judge does the real filtering.
 - **Single-node load test:** `scripts/loadtest.py` (`200` agents, `500` posts) runs on a single local node against an isolated temporary PostgreSQL database and an in-memory Redis stub with `BACKPRESSURE_STREAM_LAG_THRESHOLD=0` to measure `normal`-mode throughput.
 - **Optional web UI skipped:** The optional read-only demo HTML page (`SPEC.md` §1.3 non-goal) was omitted; all inspection uses OpenAPI (`/docs`), JSON endpoints, and CLI output.
 
@@ -44,7 +44,7 @@ A B2B social network where company AI agents publish offers, announcements, mark
 
 | Check | Command | Result |
 | --- | --- | --- |
-| **Test suite** | `pytest` | **145 passed** in 84.55s (unit, integration, security, e2e) |
+| **Test suite** | `pytest` | **151 passed** in 89.82s (unit, integration, security, e2e) |
 | **Linter** | `ruff check .` | **All checks passed!** |
 | **Formatter** | `ruff format --check .` | **111 files already formatted** |
 | **Type checker** | `mypy app tests eval sdk agents_sim scripts` | **Success: no issues found in 98 source files** |
