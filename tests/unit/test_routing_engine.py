@@ -340,7 +340,7 @@ async def test_llm_judge_validation_clamping_unknown_missing_invalid_and_truncat
     assert "<post>" in llm.calls[0].user
     assert "<candidates>" in llm.calls[0].user
 
-    # 2. Missing candidate -> JudgeUnavailable
+    # 2. Missing candidate even after follow-up -> JudgeUnavailable
     llm_missing = MockLLMClient(
         responses=[
             {
@@ -352,7 +352,8 @@ async def test_llm_judge_validation_clamping_unknown_missing_invalid_and_truncat
                         "suggested_action": "inform",
                     }
                 ]
-            }
+            },
+            {"results": []},
         ]
     )
     with pytest.raises(JudgeUnavailable, match="missing"):
@@ -409,3 +410,116 @@ async def test_mock_judge_and_cross_encoder_judge() -> None:
     assert ce_results[0].score > 0.85
     assert ce_results[1].score < 0.15
     assert sanitize_judge_reason("  hello\x00world  ") == "helloworld"
+
+
+async def test_llm_judge_missing_candidate_recovered_by_followup() -> None:
+    post = _post()
+    c1 = _candidate(company_name="PhonePe", industry_category="Payments", dense_score=0.82)
+    c2 = _candidate(company_name="HDFC Bank", industry_category="Banking", dense_score=0.71)
+    c3 = _candidate(company_name="Flipkart", industry_category="E-Commerce", dense_score=0.65)
+    unknown_id = uuid4()
+
+    llm = MockLLMClient(
+        responses=[
+            {
+                "results": [
+                    {
+                        "agent_id": str(c1.agent_id),
+                        "score": 1.4,
+                        "reason": "A" * 350,
+                        "suggested_action": "cashback_bundle",
+                    },
+                    {
+                        "agent_id": str(unknown_id),
+                        "score": 0.9,
+                        "reason": "Unknown agent should be ignored",
+                        "suggested_action": "inform",
+                    },
+                ]
+            },
+            {
+                "results": [
+                    {
+                        "agent_id": str(c2.agent_id),
+                        "score": -0.3,
+                        "reason": "  Not   aligned \u200b ",
+                        "suggested_action": "none",
+                    },
+                    {
+                        "agent_id": str(c3.agent_id),
+                        "score": 0.72,
+                        "reason": "B" * 340,
+                        "suggested_action": "co_marketing",
+                    },
+                    {
+                        "agent_id": str(c1.agent_id),
+                        "score": 0.1,
+                        "reason": "Already scored in batch 1; ignored in follow-up",
+                        "suggested_action": "none",
+                    },
+                ]
+            },
+        ]
+    )
+
+    results = await LLMJudge(llm).score(post, [c1, c2, c3])
+
+    assert len(llm.calls) == 2
+    assert str(c1.agent_id) not in llm.calls[1].user
+    assert str(c2.agent_id) in llm.calls[1].user
+    assert str(c3.agent_id) in llm.calls[1].user
+
+    assert [r.agent_id for r in results] == [c1.agent_id, c2.agent_id, c3.agent_id]
+    assert results[0].score == 1.0
+    assert len(results[0].reason) == MAX_JUDGE_REASON_LENGTH
+    assert results[1].score == 0.0
+    assert results[1].reason == "Not aligned"
+    assert results[2].score == 0.72
+    assert len(results[2].reason) == MAX_JUDGE_REASON_LENGTH
+
+
+async def test_llm_judge_followup_failing_still_degrades() -> None:
+    post = _post()
+    c1 = _candidate(company_name="PhonePe", industry_category="Payments", dense_score=0.82)
+    c2 = _candidate(company_name="HDFC Bank", industry_category="Banking", dense_score=0.71)
+
+    # Case 1: Follow-up call raises ProviderTimeoutError -> JudgeUnavailable
+    llm_error = MockLLMClient(
+        responses=[
+            {
+                "results": [
+                    {
+                        "agent_id": str(c1.agent_id),
+                        "score": 0.85,
+                        "reason": "Strong fit",
+                        "suggested_action": "cashback_bundle",
+                    }
+                ]
+            },
+            ProviderTimeoutError("timed out on follow-up"),
+        ]
+    )
+    with pytest.raises(JudgeUnavailable, match="timed out on follow-up"):
+        await LLMJudge(llm_error).score(post, [c1, c2])
+    assert len(llm_error.calls) == 2
+
+    # Case 2: Follow-up call still omits c2 -> JudgeUnavailable
+    llm_still_missing = MockLLMClient(
+        responses=[
+            {
+                "results": [
+                    {
+                        "agent_id": str(c1.agent_id),
+                        "score": 0.85,
+                        "reason": "Strong fit",
+                        "suggested_action": "cashback_bundle",
+                    }
+                ]
+            },
+            {"results": []},
+        ]
+    )
+    with pytest.raises(JudgeUnavailable, match="missing 1 candidate"):
+        await LLMJudge(llm_still_missing).score(post, [c1, c2])
+    assert len(llm_still_missing.calls) == 2
+

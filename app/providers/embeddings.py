@@ -13,6 +13,8 @@ import math
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any, Protocol, cast
 
 import httpx
@@ -46,6 +48,17 @@ class ProviderTimeoutError(ProviderError):
 
 class ProviderResponseError(ProviderError):
     """Raised when a provider returns an HTTP error or malformed payload."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after = retry_after
 
 
 class RedisCacheClient(Protocol):
@@ -308,6 +321,66 @@ def _validate_model_for_provider(provider: str, model: str) -> str:
     return cleaned
 
 
+def _scrub_secrets(text: str, headers: dict[str, str]) -> str:
+    cleaned = text
+    for header_name, header_val in headers.items():
+        if header_name.lower() in {"x-goog-api-key", "authorization", "x-api-key"}:
+            secret = header_val.removeprefix("Bearer ").strip()
+            if secret:
+                cleaned = cleaned.replace(secret, "[REDACTED]")
+    cleaned = re.sub(r"AIza[0-9A-Za-z_-]{10,}", "[REDACTED]", cleaned)
+    cleaned = re.sub(r"sk-[0-9A-Za-z_-]{10,}", "[REDACTED]", cleaned)
+    return cleaned
+
+
+def _extract_error_detail(response: httpx.Response, headers: dict[str, str]) -> str:
+    detail = ""
+    try:
+        parsed = response.json()
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        err = parsed.get("error")
+        if isinstance(err, dict):
+            msg = err.get("message")
+            if isinstance(msg, str) and msg.strip():
+                detail = msg.strip()
+        elif isinstance(err, str) and err.strip():
+            detail = err.strip()
+        elif isinstance(parsed.get("message"), str) and parsed["message"].strip():
+            detail = parsed["message"].strip()
+    if not detail:
+        raw_text = response.text.strip()
+        if raw_text:
+            detail = raw_text[:300]
+    if not detail:
+        return ""
+    return _scrub_secrets(detail, headers)[:300]
+
+
+def _parse_retry_after(raw_value: str | None) -> float | None:
+    if not raw_value:
+        return None
+    cleaned = raw_value.strip()
+    if not cleaned:
+        return None
+    try:
+        seconds = float(cleaned)
+        if math.isfinite(seconds):
+            return max(0.0, seconds)
+        return None
+    except ValueError:
+        pass
+    try:
+        target = parsedate_to_datetime(cleaned)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if target.tzinfo is None:
+        target = target.replace(tzinfo=UTC)
+    delay = (target - datetime.now(UTC)).total_seconds()
+    return max(0.0, delay)
+
+
 async def post_json_request(
     *,
     label: str,
@@ -332,10 +405,23 @@ async def post_json_request(
     except httpx.TimeoutException as exc:
         raise ProviderTimeoutError(f"{label} request timed out after {timeout_seconds}s") from exc
     except httpx.RequestError as exc:
-        raise ProviderResponseError(f"{label} request failed: {exc}") from exc
+        scrubbed = _scrub_secrets(str(exc), headers)
+        raise ProviderResponseError(f"{label} request failed: {scrubbed}") from exc
 
     if response.status_code >= 400:
-        raise ProviderResponseError(f"{label} returned HTTP {response.status_code}")
+        detail = _extract_error_detail(response, headers)
+        retry_after = _parse_retry_after(response.headers.get("Retry-After"))
+        if detail:
+            raise ProviderResponseError(
+                f"{label} returned HTTP {response.status_code}: {detail}",
+                status_code=response.status_code,
+                retry_after=retry_after,
+            )
+        raise ProviderResponseError(
+            f"{label} returned HTTP {response.status_code}",
+            status_code=response.status_code,
+            retry_after=retry_after,
+        )
     try:
         parsed = response.json()
     except ValueError as exc:

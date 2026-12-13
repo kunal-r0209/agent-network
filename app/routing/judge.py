@@ -244,15 +244,8 @@ class LLMJudge(Judge):
             uncached_score_fn=lambda batch: self._score_uncached(post, batch),
         )
 
-    async def _score_uncached(
-        self,
-        post: PostContext,
-        candidates: Sequence[Candidate],
-    ) -> list[JudgeResult]:
-        if self._llm is None:
-            raise JudgeUnavailable("LLM client is not configured")
-
-        system_prompt = load_judge_system_prompt()
+    @staticmethod
+    def _build_user_prompt(post: PostContext, candidates: Sequence[Candidate]) -> str:
         post_payload = {
             "title": post.title,
             "post_type": post.post_type.value,
@@ -281,13 +274,22 @@ class LLMJudge(Judge):
             .replace("<", "\\u003c")
             .replace(">", "\\u003e")
         )
-        user_prompt = (
+        return (
             f"<post>{post_json}</post>\n"
             f"<candidates>{candidates_json}</candidates>\n\n"
             'Return: {"results":[{"agent_id":"...","score":0.0,"reason":"max 20 words",'
             '"suggested_action":"cashback_bundle|co_marketing|inform|none"}]}'
         )
 
+    async def _score_batch(
+        self,
+        post: PostContext,
+        system_prompt: str,
+        candidates: Sequence[Candidate],
+    ) -> dict[UUID, JudgeResult]:
+        if self._llm is None:
+            raise JudgeUnavailable("LLM client is not configured")
+        user_prompt = self._build_user_prompt(post, candidates)
         try:
             parsed = await self._llm.complete_json(
                 system_prompt,
@@ -314,15 +316,39 @@ class LLMJudge(Judge):
                 reason=sanitize_judge_reason(item.reason),
                 suggested_action=item.suggested_action,
             )
+        return by_agent
 
-        missing = expected_ids - set(by_agent.keys())
-        if missing:
+    async def _score_uncached(
+        self,
+        post: PostContext,
+        candidates: Sequence[Candidate],
+    ) -> list[JudgeResult]:
+        if self._llm is None:
+            raise JudgeUnavailable("LLM client is not configured")
+
+        system_prompt = load_judge_system_prompt()
+        by_agent = await self._score_batch(post, system_prompt, candidates)
+
+        missing_candidates = [c for c in candidates if c.agent_id not in by_agent]
+        if missing_candidates:
             logger.warning(
-                "llm_judge_missing_candidates",
+                "llm_judge_missing_candidates_followup",
                 post_id=str(post.post_id),
-                missing_count=len(missing),
+                missing_count=len(missing_candidates),
             )
-            raise JudgeUnavailable(f"Judge output missing {len(missing)} candidate(s) from batch")
+            followup_by_agent = await self._score_batch(post, system_prompt, missing_candidates)
+            by_agent.update(followup_by_agent)
+
+            still_missing = [c for c in candidates if c.agent_id not in by_agent]
+            if still_missing:
+                logger.warning(
+                    "llm_judge_missing_candidates",
+                    post_id=str(post.post_id),
+                    missing_count=len(still_missing),
+                )
+                raise JudgeUnavailable(
+                    f"Judge output missing {len(still_missing)} candidate(s) from batch"
+                )
 
         return [by_agent[c.agent_id] for c in candidates]
 

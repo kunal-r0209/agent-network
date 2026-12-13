@@ -5,7 +5,9 @@ Spec section 6.3 | Phase 2
 
 from __future__ import annotations
 
+import asyncio
 import json
+import random
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
@@ -23,6 +25,7 @@ from app.providers.embeddings import (
     ProviderConfigError,
     ProviderError,
     ProviderResponseError,
+    ProviderTimeoutError,
     post_json_request,
 )
 
@@ -32,7 +35,12 @@ DEFAULT_GEMINI_LLM_MODEL = "gemini-3.8-flash"
 DEFAULT_OPENAI_LLM_MODEL = "gpt-4o-mini"
 DEFAULT_MOCK_LLM_MODEL = "mock-llm-v1"
 DEFAULT_LLM_TIMEOUT_SECONDS = 8.0
+DEFAULT_LLM_MAX_RETRIES = 3
 DEFAULT_LLM_TEMPERATURE = 0.0
+DEFAULT_GEMINI_THINKING_BUDGET = 0
+
+_TRANSIENT_HTTP_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
+_RETRY_BASE_DELAYS: tuple[float, ...] = (1.0, 3.0, 8.0)
 
 TModel = TypeVar("TModel", bound=BaseModel)
 MockHandler = Callable[[str, str, type[BaseModel]], str | dict[str, Any] | BaseModel]
@@ -177,6 +185,26 @@ def _synthesize_flat_model(schema: type[BaseModel]) -> str:
     return json.dumps(payload)
 
 
+def _is_transient_error(exc: Exception) -> bool:
+    if isinstance(exc, ProviderTimeoutError):
+        return True
+    if isinstance(exc, ProviderResponseError):
+        return exc.status_code in _TRANSIENT_HTTP_STATUS_CODES
+    return False
+
+
+def _compute_retry_delay(retry_index: int, exc: Exception) -> float:
+    if retry_index < len(_RETRY_BASE_DELAYS):
+        base = _RETRY_BASE_DELAYS[retry_index]
+    else:
+        base = _RETRY_BASE_DELAYS[-1] * (2.0 ** (retry_index - len(_RETRY_BASE_DELAYS) + 1))
+    jitter = random.uniform(0.0, 0.25 * base)
+    retry_after = exc.retry_after if isinstance(exc, ProviderResponseError) else None
+    if retry_after is not None:
+        return max(base, retry_after) + jitter
+    return base + jitter
+
+
 class LLMClient(ABC):
     """Abstract interface for JSON-structured LLM completions."""
 
@@ -188,12 +216,16 @@ class LLMClient(ABC):
         model_name: str,
         timeout_seconds: float = DEFAULT_LLM_TIMEOUT_SECONDS,
         temperature: float = DEFAULT_LLM_TEMPERATURE,
+        max_retries: int = DEFAULT_LLM_MAX_RETRIES,
     ) -> None:
         if timeout_seconds <= 0:
             raise ProviderConfigError(f"timeout_seconds must be > 0, got {timeout_seconds}")
+        if max_retries < 0:
+            raise ProviderConfigError(f"max_retries must be >= 0, got {max_retries}")
         self._model_name = model_name
         self._timeout_seconds = timeout_seconds
         self._temperature = temperature
+        self._max_retries = max_retries
 
     @property
     def model_name(self) -> str:
@@ -210,6 +242,46 @@ class LLMClient(ABC):
         """Sampling temperature (default 0.0 for deterministic structured output)."""
         return self._temperature
 
+    @property
+    def max_retries(self) -> int:
+        """Maximum number of retries for transient HTTP/timeout errors."""
+        return self._max_retries
+
+    async def _complete_raw_with_retry(
+        self,
+        system: str,
+        user: str,
+        schema: type[BaseModel],
+        *,
+        attempt: int,
+        repair_instruction: str | None = None,
+    ) -> str:
+        for retry_idx in range(self._max_retries + 1):
+            try:
+                return await self._complete_raw(
+                    system,
+                    user,
+                    schema,
+                    attempt=attempt,
+                    repair_instruction=repair_instruction,
+                )
+            except (ProviderTimeoutError, ProviderResponseError) as exc:
+                if not _is_transient_error(exc) or retry_idx >= self._max_retries:
+                    raise
+                delay = _compute_retry_delay(retry_idx, exc)
+                logger.warning(
+                    "llm_transient_error_retry",
+                    provider=self.provider_name,
+                    model=self.model_name,
+                    schema=schema.__name__,
+                    retry=retry_idx + 1,
+                    max_retries=self._max_retries,
+                    delay_seconds=round(delay, 3),
+                    error=str(exc),
+                )
+                await asyncio.sleep(delay)
+        raise AssertionError("unreachable")
+
     async def complete_json(
         self,
         system: str,
@@ -221,7 +293,7 @@ class LLMClient(ABC):
         repair_instruction: str | None = None
 
         for attempt in range(2):
-            raw_text = await self._complete_raw(
+            raw_text = await self._complete_raw_with_retry(
                 system,
                 user,
                 schema,
@@ -275,6 +347,7 @@ class MockLLMClient(LLMClient):
         model: str = DEFAULT_MOCK_LLM_MODEL,
         timeout_seconds: float = DEFAULT_LLM_TIMEOUT_SECONDS,
         temperature: float = DEFAULT_LLM_TEMPERATURE,
+        max_retries: int = 0,
         responses: Iterable[str | dict[str, Any] | BaseModel | Exception] | None = None,
         handler: MockHandler | None = None,
     ) -> None:
@@ -283,6 +356,7 @@ class MockLLMClient(LLMClient):
             model_name=cleaned_model,
             timeout_seconds=timeout_seconds,
             temperature=temperature,
+            max_retries=max_retries,
         )
         self._responses = list(responses) if responses is not None else []
         self._handler = handler
@@ -342,19 +416,25 @@ class GeminiLLMClient(LLMClient):
         base_url: str = DEFAULT_BASE_URL,
         timeout_seconds: float = DEFAULT_LLM_TIMEOUT_SECONDS,
         temperature: float = DEFAULT_LLM_TEMPERATURE,
+        max_retries: int = DEFAULT_LLM_MAX_RETRIES,
+        thinking_budget: int | None = DEFAULT_GEMINI_THINKING_BUDGET,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         if not api_key or not api_key.strip():
             raise ProviderConfigError("GEMINI_API_KEY is required when LLM_PROVIDER='gemini'")
+        if thinking_budget is not None and thinking_budget < 0:
+            raise ProviderConfigError("GEMINI_THINKING_BUDGET must be >= 0")
         cleaned_model = _validate_llm_model(self.provider_name, model)
         normalized_model = cleaned_model.removeprefix("models/")
         super().__init__(
             model_name=normalized_model,
             timeout_seconds=timeout_seconds,
             temperature=temperature,
+            max_retries=max_retries,
         )
         self._api_key = api_key.strip()
         self._base_url = base_url.rstrip("/")
+        self.thinking_budget = thinking_budget
         self._http_client = http_client
 
     async def _complete_raw(
@@ -367,14 +447,17 @@ class GeminiLLMClient(LLMClient):
         repair_instruction: str | None = None,
     ) -> str:
         user_text = _format_user_with_repair(user, repair_instruction)
+        generation_config: dict[str, Any] = {
+            "temperature": self.temperature,
+            "responseMimeType": "application/json",
+            "responseJsonSchema": schema.model_json_schema(),
+        }
+        if self.thinking_budget is not None:
+            generation_config["thinkingConfig"] = {"thinkingBudget": self.thinking_budget}
         payload: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": system}]},
             "contents": [{"role": "user", "parts": [{"text": user_text}]}],
-            "generationConfig": {
-                "temperature": self.temperature,
-                "responseMimeType": "application/json",
-                "responseJsonSchema": schema.model_json_schema(),
-            },
+            "generationConfig": generation_config,
         }
         data = await post_json_request(
             label="Gemini LLM",
@@ -420,6 +503,7 @@ class OpenAILLMClient(LLMClient):
         base_url: str = DEFAULT_BASE_URL,
         timeout_seconds: float = DEFAULT_LLM_TIMEOUT_SECONDS,
         temperature: float = DEFAULT_LLM_TEMPERATURE,
+        max_retries: int = DEFAULT_LLM_MAX_RETRIES,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         if not api_key or not api_key.strip():
@@ -429,6 +513,7 @@ class OpenAILLMClient(LLMClient):
             model_name=cleaned_model,
             timeout_seconds=timeout_seconds,
             temperature=temperature,
+            max_retries=max_retries,
         )
         self._api_key = api_key.strip()
         self._base_url = base_url.rstrip("/")
@@ -503,12 +588,17 @@ def get_llm_client(
         return GeminiLLMClient(
             api_key=resolved.GEMINI_API_KEY,
             model=resolved.LLM_MODEL,
+            timeout_seconds=resolved.LLM_TIMEOUT_SECONDS,
+            max_retries=resolved.LLM_MAX_RETRIES,
+            thinking_budget=resolved.GEMINI_THINKING_BUDGET,
             http_client=http_client,
         )
     if provider == "openai":
         return OpenAILLMClient(
             api_key=resolved.OPENAI_API_KEY,
             model=resolved.LLM_MODEL,
+            timeout_seconds=resolved.LLM_TIMEOUT_SECONDS,
+            max_retries=resolved.LLM_MAX_RETRIES,
             http_client=http_client,
         )
     raise ProviderConfigError(f"Unsupported LLM_PROVIDER: {provider!r}")
@@ -516,6 +606,8 @@ def get_llm_client(
 
 __all__ = [
     "DEFAULT_GEMINI_LLM_MODEL",
+    "DEFAULT_GEMINI_THINKING_BUDGET",
+    "DEFAULT_LLM_MAX_RETRIES",
     "DEFAULT_LLM_TEMPERATURE",
     "DEFAULT_LLM_TIMEOUT_SECONDS",
     "DEFAULT_MOCK_LLM_MODEL",

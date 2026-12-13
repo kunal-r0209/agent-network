@@ -20,6 +20,7 @@ from app.providers import (
     MockLLMClient,
     OpenAILLMClient,
     ProviderConfigError,
+    ProviderError,
     ProviderResponseError,
     ProviderTimeoutError,
     get_llm_client,
@@ -106,7 +107,13 @@ async def test_mock_llm_single_retry_on_invalid_json_and_schema() -> None:
 
 
 @respx.mock
-async def test_gemini_llm_client_json_retry_timeout_and_errors() -> None:
+async def test_gemini_llm_client_json_retry_timeout_and_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr("app.providers.llm.asyncio.sleep", _no_sleep)
     url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/"
         f"{DEFAULT_GEMINI_LLM_MODEL}:generateContent"
@@ -231,3 +238,215 @@ def test_get_llm_client_factory_and_model_validation() -> None:
     )
     with pytest.raises(ProviderConfigError, match="does not match provider 'openai'"):
         get_llm_client(mismatched_openai)
+
+
+@respx.mock
+async def test_gemini_thinking_budget_timeout_config_and_error_detail_scrubbing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr("app.providers.llm.asyncio.sleep", _no_sleep)
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{DEFAULT_GEMINI_LLM_MODEL}:generateContent"
+    )
+    route = respx.post(url).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": (
+                                        '{"score": 0.9, "verdict": "SAFE", '
+                                        '"action": "bundle", "tags": [], "accepted": true}'
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+    )
+
+    configured = _IsolatedSettings(
+        LLM_PROVIDER="gemini",
+        GEMINI_API_KEY="AIzaFakeKey1234567890",
+        LLM_TIMEOUT_SECONDS=25,
+        GEMINI_THINKING_BUDGET=0,
+    )
+    client = get_llm_client(configured)
+    assert isinstance(client, GeminiLLMClient)
+    assert client.timeout_seconds == 25.0
+    assert client.thinking_budget == 0
+
+    await client.complete_json("sys", "usr", _FlatJudgeResult)
+    assert b'"thinkingConfig":{"thinkingBudget":0}' in route.calls[0].request.content
+
+    # Omitting thinkingBudget when GEMINI_THINKING_BUDGET is None / empty string
+    no_budget_settings = _IsolatedSettings.model_validate(
+        {
+            "LLM_PROVIDER": "gemini",
+            "GEMINI_API_KEY": "AIzaFakeKey1234567890",
+            "GEMINI_THINKING_BUDGET": "",
+        }
+    )
+    no_budget_client = get_llm_client(no_budget_settings)
+    assert isinstance(no_budget_client, GeminiLLMClient)
+    assert no_budget_client.thinking_budget is None
+    await no_budget_client.complete_json("sys", "usr", _FlatJudgeResult)
+    assert b"thinkingConfig" not in route.calls[1].request.content
+
+    # Configurable timeout error reports the configured timeout
+    respx.post(url).mock(side_effect=httpx.ReadTimeout("timed out"))
+    with pytest.raises(ProviderTimeoutError, match="25.0s"):
+        await client.complete_json("sys", "usr", _FlatJudgeResult)
+
+    # 4xx/5xx includes HTTP status and Google's error.message, never the API key
+    respx.post(url).mock(
+        return_value=httpx.Response(
+            400,
+            json={
+                "error": {
+                    "code": 400,
+                    "message": "API key not valid: AIzaFakeKey1234567890",
+                    "status": "INVALID_ARGUMENT",
+                }
+            },
+        )
+    )
+    with pytest.raises(ProviderResponseError) as exc_info:
+        await client.complete_json("sys", "usr", _FlatJudgeResult)
+    msg = str(exc_info.value)
+    assert "HTTP 400" in msg
+    assert "API key not valid" in msg
+    assert "AIzaFakeKey1234567890" not in msg
+    assert "[REDACTED]" in msg
+
+    # Validation bounds: LLM_TIMEOUT_SECONDS <= 60
+    with pytest.raises(ValueError):
+        _IsolatedSettings(LLM_TIMEOUT_SECONDS=61)
+    with pytest.raises(ValueError):
+        _IsolatedSettings(LLM_TIMEOUT_SECONDS=0)
+
+
+@respx.mock
+async def test_llm_retry_503_then_success_respects_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleep_delays: list[float] = []
+
+    async def _record_sleep(seconds: float) -> None:
+        sleep_delays.append(seconds)
+
+    monkeypatch.setattr("app.providers.llm.asyncio.sleep", _record_sleep)
+
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{DEFAULT_GEMINI_LLM_MODEL}:generateContent"
+    )
+    route = respx.post(url).mock(
+        side_effect=[
+            httpx.Response(503, headers={"Retry-After": "2"}, json={"error": "unavailable"}),
+            httpx.Response(503, json={"error": "still unavailable"}),
+            httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": (
+                                            '{"score": 0.85, "verdict": "SAFE", '
+                                            '"action": "bundle", "tags": ["upi"], '
+                                            '"accepted": true}'
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+            ),
+        ]
+    )
+
+    client = GeminiLLMClient(api_key="gem-key", model=DEFAULT_GEMINI_LLM_MODEL)
+    result = await client.complete_json("sys", "usr", _FlatJudgeResult)
+
+    assert result.score == 0.85
+    assert route.call_count == 3
+    assert len(sleep_delays) == 2
+    assert sleep_delays[0] >= 2.0
+    assert 3.0 <= sleep_delays[1] <= 3.75
+
+
+@respx.mock
+async def test_llm_retry_four_503s_then_provider_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleep_delays: list[float] = []
+
+    async def _record_sleep(seconds: float) -> None:
+        sleep_delays.append(seconds)
+
+    monkeypatch.setattr("app.providers.llm.asyncio.sleep", _record_sleep)
+
+    url = "https://api.openai.com/v1/chat/completions"
+    route = respx.post(url).mock(
+        side_effect=[
+            httpx.Response(503, json={"error": "unavailable 1"}),
+            httpx.Response(503, json={"error": "unavailable 2"}),
+            httpx.Response(503, json={"error": "unavailable 3"}),
+            httpx.Response(503, json={"error": "unavailable 4"}),
+        ]
+    )
+
+    settings = _IsolatedSettings(
+        LLM_PROVIDER="openai",
+        LLM_MODEL="gpt-4o-mini",
+        OPENAI_API_KEY="sk-test",
+    )
+    client = get_llm_client(settings)
+    assert client.max_retries == 3
+
+    with pytest.raises(ProviderError, match="HTTP 503"):
+        await client.complete_json("sys", "usr", _FlatJudgeResult)
+
+    assert route.call_count == 4
+    assert len(sleep_delays) == 3
+    assert 1.0 <= sleep_delays[0] <= 1.25
+    assert 3.0 <= sleep_delays[1] <= 3.75
+    assert 8.0 <= sleep_delays[2] <= 10.0
+
+
+@respx.mock
+async def test_llm_400_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    sleep_delays: list[float] = []
+
+    async def _record_sleep(seconds: float) -> None:
+        sleep_delays.append(seconds)
+
+    monkeypatch.setattr("app.providers.llm.asyncio.sleep", _record_sleep)
+
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{DEFAULT_GEMINI_LLM_MODEL}:generateContent"
+    )
+    route = respx.post(url).mock(
+        return_value=httpx.Response(400, json={"error": "bad request"})
+    )
+
+    client = GeminiLLMClient(api_key="gem-key", model=DEFAULT_GEMINI_LLM_MODEL)
+    with pytest.raises(ProviderResponseError, match="HTTP 400"):
+        await client.complete_json("sys", "usr", _FlatJudgeResult)
+
+    assert route.call_count == 1
+    assert sleep_delays == []
+

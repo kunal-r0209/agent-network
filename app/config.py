@@ -36,6 +36,9 @@ class Settings(BaseSettings):
     EMBEDDING_DIM: int = Field(default=384, ge=1)
     LLM_PROVIDER: Literal["gemini", "openai", "mock"] = "gemini"
     LLM_MODEL: str = "gemini-3.8-flash"
+    LLM_TIMEOUT_SECONDS: float = Field(default=8.0, gt=0.0, le=60.0)
+    LLM_MAX_RETRIES: int = Field(default=3, ge=0)
+    GEMINI_THINKING_BUDGET: int | None = Field(default=0, ge=0, le=24576)
     GEMINI_API_KEY: str | None = Field(default=None, repr=False)
     OPENAI_API_KEY: str | None = Field(default=None, repr=False)
     JUDGE_MODE: Literal["llm", "cross_encoder", "mock"] = "llm"
@@ -75,6 +78,7 @@ class Settings(BaseSettings):
         "SECRET_ENCRYPTION_KEY",
         "GEMINI_API_KEY",
         "OPENAI_API_KEY",
+        "GEMINI_THINKING_BUDGET",
         mode="before",
     )
     @classmethod
