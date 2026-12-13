@@ -815,6 +815,8 @@ def _build_eval_settings(
     updates: dict[str, Any] = {
         "DATABASE_URL": temp_db_url,
         "AUTO_APPROVE_DEMO": True,
+        "EXPLORATION_RATE": 0.0,
+        "BACKPRESSURE_STREAM_LAG_THRESHOLD": 0,
     }
     if not base_settings.SECRET_ENCRYPTION_KEY:
         updates["SECRET_ENCRYPTION_KEY"] = Fernet.generate_key().decode("ascii")

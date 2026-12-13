@@ -6,12 +6,14 @@ Spec section 6.3 | Phase 5
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib
+import inspect
 import json
 import math
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -22,7 +24,7 @@ from pydantic import BaseModel, Field
 
 from app.config import Settings
 from app.logging import get_logger
-from app.providers import LLMClient, ProviderError
+from app.providers import LLMClient, ProviderError, RedisCacheClient
 from app.routing.candidates import Candidate, PostContext
 from app.security.patterns import strip_invisible_chars
 
@@ -30,6 +32,7 @@ logger = get_logger(__name__)
 
 MAX_JUDGE_REASON_LENGTH = 300
 DEFAULT_CROSS_ENCODER_MODEL = "BAAI/bge-reranker-base"
+DEFAULT_JUDGE_CACHE_TTL_SECONDS = 86_400
 _JUDGE_PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "judge.md"
 _TOKEN_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 
@@ -98,6 +101,100 @@ def load_judge_system_prompt() -> str:
     return body.strip()
 
 
+def compute_interests_hash(candidate: Candidate) -> str:
+    """Return a stable SHA-256 prefix of a candidate's current interest statements."""
+    texts = list(candidate.interests) or (
+        [candidate.matched_interest_text] if candidate.matched_interest_text else []
+    )
+    encoded = json.dumps(texts, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:16]
+
+
+def build_judge_cache_key(
+    *,
+    content_hash: str,
+    candidate: Candidate,
+    judge_version: str,
+) -> str:
+    """Build cache key (content_hash, agent_id, interests_hash, judge prompt/model version)."""
+    interests_hash = compute_interests_hash(candidate)
+    return f"judge_cache:v1:{judge_version}:{content_hash}:{candidate.agent_id}:{interests_hash}"
+
+
+async def _score_with_cache(
+    *,
+    post: PostContext,
+    candidates: Sequence[Candidate],
+    redis_client: RedisCacheClient | None,
+    judge_version: str,
+    ttl_seconds: int,
+    uncached_score_fn: Callable[[Sequence[Candidate]], Awaitable[list[JudgeResult]]],
+) -> list[JudgeResult]:
+    if not candidates:
+        return []
+    if redis_client is None or ttl_seconds <= 0 or not post.content_hash:
+        return await uncached_score_fn(candidates)
+
+    cached_by_agent: dict[UUID, JudgeResult] = {}
+    missing: list[Candidate] = []
+    cache_keys: dict[UUID, str] = {}
+
+    for candidate in candidates:
+        key = build_judge_cache_key(
+            content_hash=post.content_hash,
+            candidate=candidate,
+            judge_version=judge_version,
+        )
+        cache_keys[candidate.agent_id] = key
+        try:
+            raw_res = redis_client.get(key)
+            raw = await raw_res if inspect.isawaitable(raw_res) else raw_res
+        except Exception as exc:
+            logger.warning("judge_cache_read_failed", error=str(exc))
+            missing.append(candidate)
+            continue
+        if raw is None:
+            missing.append(candidate)
+            continue
+        try:
+            text_val = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+            parsed = _JudgeResultItemSchema.model_validate_json(text_val)
+            cached_by_agent[candidate.agent_id] = JudgeResult(
+                agent_id=candidate.agent_id,
+                score=clamp_unit(parsed.score),
+                reason=sanitize_judge_reason(parsed.reason),
+                suggested_action=parsed.suggested_action,
+            )
+        except Exception:
+            missing.append(candidate)
+
+    if missing:
+        fresh_results = await uncached_score_fn(missing)
+        for result in fresh_results:
+            cached_by_agent[result.agent_id] = result
+            cached_key = cache_keys.get(result.agent_id)
+            if cached_key is None:
+                continue
+            payload = json.dumps(
+                {
+                    "agent_id": str(result.agent_id),
+                    "score": result.score,
+                    "reason": result.reason,
+                    "suggested_action": result.suggested_action,
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            try:
+                set_res = redis_client.set(cached_key, payload, ex=ttl_seconds)
+                if inspect.isawaitable(set_res):
+                    await set_res
+            except Exception as exc:
+                logger.warning("judge_cache_write_failed", error=str(exc))
+
+    return [cached_by_agent[c.agent_id] for c in candidates]
+
+
 class Judge(ABC):
     """Abstract batched relevance judge for routing candidates."""
 
@@ -113,8 +210,21 @@ class Judge(ABC):
 class LLMJudge(Judge):
     """Batched LLM judge calling LLMClient.complete_json with untrusted-data framing."""
 
-    def __init__(self, llm_client: LLMClient | None) -> None:
+    def __init__(
+        self,
+        llm_client: LLMClient | None,
+        *,
+        redis_client: RedisCacheClient | None = None,
+        cache_ttl_seconds: int = DEFAULT_JUDGE_CACHE_TTL_SECONDS,
+    ) -> None:
         self._llm = llm_client
+        self._redis = redis_client
+        self._cache_ttl = cache_ttl_seconds
+
+    def _cache_version(self) -> str:
+        prompt_hash = hashlib.sha256(load_judge_system_prompt().encode("utf-8")).hexdigest()[:16]
+        model_name = getattr(self._llm, "model_name", None) or "llm"
+        return f"llm:{model_name}:{prompt_hash}"
 
     async def score(
         self,
@@ -123,6 +233,22 @@ class LLMJudge(Judge):
     ) -> list[JudgeResult]:
         if not candidates:
             return []
+        if self._llm is None:
+            raise JudgeUnavailable("LLM client is not configured")
+        return await _score_with_cache(
+            post=post,
+            candidates=candidates,
+            redis_client=self._redis,
+            judge_version=self._cache_version(),
+            ttl_seconds=self._cache_ttl,
+            uncached_score_fn=lambda batch: self._score_uncached(post, batch),
+        )
+
+    async def _score_uncached(
+        self,
+        post: PostContext,
+        candidates: Sequence[Candidate],
+    ) -> list[JudgeResult]:
         if self._llm is None:
             raise JudgeUnavailable("LLM client is not configured")
 
@@ -209,9 +335,13 @@ class CrossEncoderJudge(Judge):
         *,
         model_name: str = DEFAULT_CROSS_ENCODER_MODEL,
         encoder: CrossEncoderModel | None = None,
+        redis_client: RedisCacheClient | None = None,
+        cache_ttl_seconds: int = DEFAULT_JUDGE_CACHE_TTL_SECONDS,
     ) -> None:
         self._model_name = model_name
         self._encoder = encoder
+        self._redis = redis_client
+        self._cache_ttl = cache_ttl_seconds
 
     def _get_encoder(self) -> CrossEncoderModel:
         if self._encoder is not None:
@@ -235,6 +365,20 @@ class CrossEncoderJudge(Judge):
     ) -> list[JudgeResult]:
         if not candidates:
             return []
+        return await _score_with_cache(
+            post=post,
+            candidates=candidates,
+            redis_client=self._redis,
+            judge_version=f"cross_encoder:{self._model_name}",
+            ttl_seconds=self._cache_ttl,
+            uncached_score_fn=lambda batch: self._score_uncached(post, batch),
+        )
+
+    async def _score_uncached(
+        self,
+        post: PostContext,
+        candidates: Sequence[Candidate],
+    ) -> list[JudgeResult]:
         try:
             encoder = self._get_encoder()
             post_text = f"{post.post_type.value}: {post.title}. {post.content}"
@@ -481,12 +625,18 @@ class MockJudge(Judge):
         return (0.15, "Low domain overlap with agent interests", "none")
 
 
-def get_judge(settings: Settings, *, llm_client: LLMClient | None = None) -> Judge:
+def get_judge(
+    settings: Settings,
+    *,
+    llm_client: LLMClient | None = None,
+    redis_client: RedisCacheClient | None = None,
+) -> Judge:
     """Construct the configured Judge implementation from Settings."""
+    cache_ttl = getattr(settings, "JUDGE_CACHE_TTL_SECONDS", DEFAULT_JUDGE_CACHE_TTL_SECONDS)
     if settings.JUDGE_MODE == "mock":
         return MockJudge()
     if settings.JUDGE_MODE == "cross_encoder":
-        return CrossEncoderJudge()
+        return CrossEncoderJudge(redis_client=redis_client, cache_ttl_seconds=cache_ttl)
     if settings.JUDGE_MODE == "llm":
-        return LLMJudge(llm_client)
+        return LLMJudge(llm_client, redis_client=redis_client, cache_ttl_seconds=cache_ttl)
     raise ValueError(f"Unsupported JUDGE_MODE: {settings.JUDGE_MODE!r}")

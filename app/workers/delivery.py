@@ -26,7 +26,7 @@ from uuid import UUID
 
 import httpx
 import redis.asyncio as aioredis
-from prometheus_client import Counter, Gauge
+import structlog
 from redis.exceptions import ResponseError
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -47,6 +47,7 @@ from app.db.models import (
 )
 from app.db.session import create_engine_from_settings, create_session_factory
 from app.logging import configure_logging, get_logger, redact_sensitive_text
+from app.metrics import WEBHOOK_DELIVERIES_TOTAL, WEBHOOK_SUCCESS_RATIO
 from app.security.auth import SecretEncryptionError, decrypt_webhook_secret
 from app.security.hmac import sign_webhook
 from app.security.ssrf import ResolverFn, SSRFValidationError, send_pinned_webhook
@@ -68,16 +69,6 @@ DEFAULT_CIRCUIT_PROBE_LOCK_SECONDS = 30
 RETRY_BACKOFF_SECONDS: tuple[int, ...] = (5, 30, 120, 600, 3600)
 WEBHOOK_CONNECT_TIMEOUT_SECONDS = 2.0
 WEBHOOK_READ_TIMEOUT_SECONDS = 5.0
-
-WEBHOOK_DELIVERIES_TOTAL = Counter(
-    "webhook_deliveries_total",
-    "Total webhook delivery outcomes by event type and outcome",
-    ["event_type", "outcome"],
-)
-WEBHOOK_SUCCESS_RATIO = Gauge(
-    "webhook_success_ratio",
-    "Ratio of successful webhook deliveries to completed attempts",
-)
 
 _metrics_success_count = 0
 _metrics_attempt_count = 0
@@ -1159,62 +1150,75 @@ async def process_delivery_batch(
     limiter = concurrency_limiter or HostConcurrencyLimiter()
 
     async def _handle_message(msg_id: str, fields: dict[Any, Any]) -> tuple[str, bool]:
-        stream_attempts = await _get_stream_delivery_count(
-            redis_client,
-            stream=stream,
-            group=group,
-            msg_id=msg_id,
-        )
-        if stream_attempts > max_stream_attempts:
-            logger.error(
-                "delivery_poison_message_acked",
+        decoded = {_decode_str(k): _decode_str(v).strip() for k, v in fields.items()}
+        ctx: dict[str, str] = {}
+        if decoded.get("correlation_id"):
+            ctx["correlation_id"] = decoded["correlation_id"]
+        if decoded.get("post_id"):
+            ctx["post_id"] = decoded["post_id"]
+        structlog.contextvars.clear_contextvars()
+        if ctx:
+            structlog.contextvars.bind_contextvars(**ctx)
+
+        try:
+            stream_attempts = await _get_stream_delivery_count(
+                redis_client,
                 stream=stream,
                 group=group,
                 msg_id=msg_id,
-                attempts=stream_attempts,
             )
-            await _maybe_await(redis_client.xack(stream, group, msg_id))
-            return "poisoned", True
-
-        try:
-            target_kind, target_id = _extract_delivery_target(fields)
-            outcome = await deliver_target(
-                target_kind=target_kind,
-                target_id=target_id,
-                session_factory=session_factory,
-                settings=settings,
-                redis_client=redis_client,
-                circuit_breaker=cb,
-                concurrency_limiter=limiter,
-                http_client=http_client,
-                resolver=resolver,
-                max_attempts=max_delivery_attempts,
-            )
-        except Exception as exc:
-            if stream_attempts >= max_stream_attempts:
+            if stream_attempts > max_stream_attempts:
                 logger.error(
                     "delivery_poison_message_acked",
                     stream=stream,
                     group=group,
                     msg_id=msg_id,
                     attempts=stream_attempts,
-                    error=str(exc),
                 )
                 await _maybe_await(redis_client.xack(stream, group, msg_id))
                 return "poisoned", True
-            logger.warning(
-                "delivery_message_processing_failed",
-                stream=stream,
-                group=group,
-                msg_id=msg_id,
-                attempts=stream_attempts,
-                error=str(exc),
-            )
-            return "error", False
 
-        # Always XACK once the Postgres state/next_attempt_at is updated; sweeper handles retries.
-        await _maybe_await(redis_client.xack(stream, group, msg_id))
-        return outcome.status, True
+            try:
+                target_kind, target_id = _extract_delivery_target(fields)
+                outcome = await deliver_target(
+                    target_kind=target_kind,
+                    target_id=target_id,
+                    session_factory=session_factory,
+                    settings=settings,
+                    redis_client=redis_client,
+                    circuit_breaker=cb,
+                    concurrency_limiter=limiter,
+                    http_client=http_client,
+                    resolver=resolver,
+                    max_attempts=max_delivery_attempts,
+                )
+            except Exception as exc:
+                if stream_attempts >= max_stream_attempts:
+                    logger.error(
+                        "delivery_poison_message_acked",
+                        stream=stream,
+                        group=group,
+                        msg_id=msg_id,
+                        attempts=stream_attempts,
+                        error=str(exc),
+                    )
+                    await _maybe_await(redis_client.xack(stream, group, msg_id))
+                    return "poisoned", True
+                logger.warning(
+                    "delivery_message_processing_failed",
+                    stream=stream,
+                    group=group,
+                    msg_id=msg_id,
+                    attempts=stream_attempts,
+                    error=str(exc),
+                )
+                return "error", False
+
+            # Always XACK once Postgres state/next_attempt_at is saved; sweeper handles retries.
+            await _maybe_await(redis_client.xack(stream, group, msg_id))
+            return outcome.status, True
+        finally:
+            structlog.contextvars.clear_contextvars()
 
     results = await asyncio.gather(*(_handle_message(mid, flds) for mid, flds in messages))
     processed = len(results)

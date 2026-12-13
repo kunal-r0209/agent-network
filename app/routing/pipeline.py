@@ -14,7 +14,6 @@ from typing import Any, Protocol
 from uuid import UUID
 
 import structlog
-from prometheus_client import Counter, Histogram
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -34,6 +33,15 @@ from app.db.models import (
 )
 from app.deps import RedisStreamClient
 from app.logging import get_logger
+from app.metrics import (
+    CANDIDATES_PER_POST,
+    DEGRADED_ROUTES_TOTAL,
+    JUDGE_LATENCY_SECONDS,
+    PUSH_PER_POST,
+    ROUTE_LATENCY_SECONDS,
+    STREAM_LAG,
+    measure_stream_lag,
+)
 from app.providers import (
     EmbeddingProvider,
     LLMClient,
@@ -62,7 +70,7 @@ from app.services.moderation import (
     moderate_post,
     record_moderation_event,
 )
-from app.services.posts import build_post_embedding_text
+from app.services.posts import POSTS_NEW_STREAM, build_post_embedding_text
 from app.services.trust import TRUST_PENALTY_BLOCKED_POST, apply_trust_delta
 
 logger = get_logger(__name__)
@@ -70,28 +78,6 @@ logger = get_logger(__name__)
 NOTIF_DUE_STREAM = "notif.due"
 NOTIF_DUE_MAXLEN = 10_000
 DEFAULT_NOTIFICATION_TTL_DAYS = 7
-
-# SPEC section 10.4 routing Prometheus metrics (prometheus-client is in SPEC 12.5)
-ROUTE_LATENCY_SECONDS = Histogram(
-    "route_latency_seconds",
-    "End-to-end post routing latency in seconds",
-)
-JUDGE_LATENCY_SECONDS = Histogram(
-    "judge_latency_seconds",
-    "Relevance judge latency per post in seconds",
-)
-CANDIDATES_PER_POST = Histogram(
-    "candidates_per_post",
-    "Total candidate agents considered per post",
-)
-PUSH_PER_POST = Histogram(
-    "push_per_post",
-    "Number of PUSH notifications created per post",
-)
-DEGRADED_ROUTES_TOTAL = Counter(
-    "degraded_routes_total",
-    "Total posts routed in degraded mode",
-)
 
 
 class RedisRoutingClient(RedisStreamClient, RedisBudgetClient, RedisCacheClient, Protocol):
@@ -316,6 +302,7 @@ async def _persist_routing_results(
     decisions: Sequence[ScoredCandidate | DroppedCandidate],
     route_mode: RouteMode,
     moderation_decision: ModerationDecision | None = None,
+    stage_latencies_ms: dict[str, float] | None = None,
 ) -> tuple[bool, list[tuple[UUID, UUID, DeliveryTier]]]:
     """Persist routing_decisions, notifications, moderation_events, and ROUTED post state."""
     now = datetime.now(UTC)
@@ -339,6 +326,8 @@ async def _persist_routing_results(
         locked_post.routing_status = RoutingStatus.ROUTED
         locked_post.routed_at = now
         locked_post.routing_started_at = None
+        if stage_latencies_ms is not None:
+            locked_post.stage_latencies_ms = dict(stage_latencies_ms)
 
         if moderation_decision is not None:
             record_moderation_event(
@@ -365,6 +354,7 @@ async def _persist_routing_results(
                 decision = item.decision
                 reason = item.reason
                 item_mode: str = item.route_mode
+                is_exploration = item.is_exploration
             else:
                 agent_id = item.agent_id
                 source = item.source
@@ -375,6 +365,7 @@ async def _persist_routing_results(
                 decision = item.decision
                 reason = item.reason
                 item_mode = route_mode
+                is_exploration = False
 
             decision_rows.append(
                 {
@@ -388,6 +379,7 @@ async def _persist_routing_results(
                     "decision": decision,
                     "reason": reason,
                     "route_mode": item_mode,
+                    "is_exploration": is_exploration,
                 }
             )
 
@@ -407,6 +399,7 @@ async def _persist_routing_results(
                         "status": NotificationStatus.QUEUED,
                         "next_attempt_at": now if tier == DeliveryTier.PUSH else None,
                         "expires_at": notif_expires_at,
+                        "is_exploration": is_exploration,
                     }
                 )
 
@@ -442,6 +435,7 @@ async def route_post(
     llm_client: LLMClient | None = None,
     moderation_classifier: ModerationClassifier | None = None,
     redis_client: RedisRoutingClient | None = None,
+    backpressure: bool | None = None,
 ) -> RoutingOutcome | None:
     """Execute the SPEC section 6 routing pipeline for a single post idempotently."""
     started = time.perf_counter()
@@ -562,6 +556,17 @@ async def route_post(
         )
         stage_latencies_ms["filters"] = (time.perf_counter() - filter_started) * 1000.0
 
+        # Backpressure check (SPEC 10.3): switch to degraded mode if posts.new lag exceeds limit.
+        backpressure_active = False
+        if backpressure is not None:
+            backpressure_active = backpressure
+        else:
+            lag_threshold = getattr(resolved_settings, "BACKPRESSURE_STREAM_LAG_THRESHOLD", 0)
+            if lag_threshold > 0 and redis_client is not None:
+                stream_lag = await measure_stream_lag(redis_client, POSTS_NEW_STREAM)
+                STREAM_LAG.labels(stream=POSTS_NEW_STREAM).set(float(stream_lag))
+                backpressure_active = stream_lag > lag_threshold
+
         # [4] Judge outside any DB transaction
         resolved_judge = judge
         if resolved_judge is None:
@@ -572,12 +577,25 @@ async def route_post(
                 except ProviderError as exc:
                     logger.warning("llm_client_init_failed", error=str(exc))
                     resolved_llm = None
-            resolved_judge = get_judge(resolved_settings, llm_client=resolved_llm)
+            resolved_judge = get_judge(
+                resolved_settings,
+                llm_client=resolved_llm,
+                redis_client=redis_client,
+            )
 
         route_mode: RouteMode = "normal"
         scored: list[ScoredCandidate]
         judge_elapsed_s = 0.0
-        if to_judge:
+        if backpressure_active:
+            route_mode = "degraded"
+            DEGRADED_ROUTES_TOTAL.inc()
+            logger.warning(
+                "routing_backpressure_degraded",
+                post_id=str(post_id),
+            )
+            score_started = time.perf_counter()
+            scored = score_and_tier_degraded(to_judge, resolved_settings)
+        elif to_judge:
             judge_started = time.perf_counter()
             try:
                 judge_results = await resolved_judge.score(claimed, to_judge)
@@ -609,16 +627,20 @@ async def route_post(
 
         # [5] Read daily budgets from Redis and apply caps in order (outside DB txn)
         budget_store = DailyBudgetStore(redis_client)
-        push_candidate_ids = [
-            item.candidate.agent_id for item in scored if item.decision == RoutingDecisionType.PUSH
+        budget_candidate_ids = [
+            item.candidate.agent_id
+            for item in scored
+            if item.decision in {RoutingDecisionType.PUSH, RoutingDecisionType.DIGEST}
         ]
-        used_budgets = await budget_store.get_used_counts(push_candidate_ids)
+        used_budgets = await budget_store.get_used_counts(budget_candidate_ids)
         capped = apply_caps(
             scored,
             post=claimed,
             settings=resolved_settings,
             used_budget_by_agent=used_budgets,
             route_mode=route_mode,
+            exploration_rate=getattr(resolved_settings, "EXPLORATION_RATE", 0.03),
+            backpressure_active=backpressure_active,
         )
         all_decisions: list[ScoredCandidate | DroppedCandidate] = [
             *capped,
@@ -629,12 +651,17 @@ async def route_post(
 
         # [6] Persist all decisions + notifications in one transaction
         persist_started = time.perf_counter()
+        persisted_latencies = {
+            **stage_latencies_ms,
+            "total": (time.perf_counter() - started) * 1000.0,
+        }
         persisted, inserted_notifs = await _persist_routing_results(
             session_factory,
             post=claimed,
             decisions=all_decisions,
             route_mode=route_mode,
             moderation_decision=mod_decision,
+            stage_latencies_ms=persisted_latencies,
         )
         if not persisted:
             logger.info("post_routing_aborted_retracted_or_unclaimed", post_id=str(post_id))

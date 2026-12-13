@@ -56,6 +56,13 @@ class Settings(BaseSettings):
     ROUTER_MAX_DELIVERY_ATTEMPTS: int = Field(default=5, ge=1)
     ROUTING_STUCK_SECONDS: int = Field(default=300, ge=1)
 
+    # Phase 10 feedback, exploration, and scale hardening (Spec sections 9, 10)
+    EXPLORATION_RATE: float = Field(default=0.03, ge=0.0, le=1.0)
+    FEEDBACK_MIN_NOTIFIED: int = Field(default=10, ge=1)
+    BACKPRESSURE_STREAM_LAG_THRESHOLD: int = Field(default=500, ge=0)
+    MAX_PENDING_POSTS_PER_AUTHOR: int = Field(default=50, ge=1)
+    JUDGE_CACHE_TTL_SECONDS: int = Field(default=86400, ge=0)
+
     @field_validator("LOG_LEVEL", mode="before")
     @classmethod
     def _normalize_log_level(cls, value: object) -> object:

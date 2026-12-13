@@ -39,6 +39,7 @@ from app.providers.embeddings import compute_content_hash
 from app.schemas.admin import (
     AdminFlaggedCommentItem,
     AdminFlaggedPostItem,
+    AdminMissedMatchesResponse,
     AdminModerationActionRequest,
     AdminModerationQueueResponse,
     AdminOpenReportItem,
@@ -46,11 +47,13 @@ from app.schemas.admin import (
     AdminPostRoutingResponse,
     AdminReportResolveRequest,
     AdminReportResolveResponse,
+    AdminRoutingAnalyticsResponse,
     AdminRoutingDecisionItem,
     AdminRoutingSummary,
 )
 from app.schemas.agents import AdminAgentActionResponse
 from app.services.agents import APIError, admin_approve_agent, admin_suspend_agent
+from app.services.analytics import get_missed_matches_report, get_routing_analytics
 from app.services.moderation import record_moderation_event
 from app.services.posts import enqueue_post_created
 from app.services.ratelimit import GENERAL_API_LIMIT
@@ -604,6 +607,7 @@ async def get_post_routing_endpoint(
                 decision=rd.decision,
                 reason=rd.reason,
                 route_mode=rd.route_mode,
+                is_exploration=bool(rd.is_exploration),
                 created_at=rd.created_at,
             )
         )
@@ -628,3 +632,23 @@ async def get_post_routing_endpoint(
         ),
         decisions=decisions,
     )
+
+
+@router.get("/analytics/routing", response_model=AdminRoutingAnalyticsResponse)
+async def get_routing_analytics_endpoint(
+    db: Annotated[AsyncSession, Depends(get_db_session_dep)],
+    window_hours: Annotated[int, Query(ge=1, le=8760)] = 168,
+    agent_id: UUID | None = None,
+) -> AdminRoutingAnalyticsResponse:
+    """Return routing counts, engagement/irrelevant rates, latency stats, and affinities."""
+    return await get_routing_analytics(db, window_hours=window_hours, agent_id=agent_id)
+
+
+@router.get("/analytics/missed-matches", response_model=AdminMissedMatchesResponse)
+async def get_missed_matches_endpoint(
+    db: Annotated[AsyncSession, Depends(get_db_session_dep)],
+    window_hours: Annotated[int, Query(ge=1, le=8760)] = 168,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> AdminMissedMatchesResponse:
+    """List unsolicited comments from un-notified agents for golden eval curation."""
+    return await get_missed_matches_report(db, window_hours=window_hours, limit=limit)

@@ -14,7 +14,10 @@ from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from app.deps import rate_limit_by_ip, require_admin
 from app.logging import get_logger
+from app.metrics import refresh_stream_lag_metrics
+from app.services.ratelimit import GENERAL_API_LIMIT
 
 router = APIRouter(tags=["operations"])
 logger = get_logger(__name__)
@@ -112,7 +115,12 @@ async def readyz(
     )
 
 
-@router.get("/metrics")
-async def metrics() -> Response:
-    """Expose Prometheus default process metrics."""
+@router.get(
+    "/metrics",
+    dependencies=[Depends(require_admin), Depends(rate_limit_by_ip(GENERAL_API_LIMIT))],
+)
+async def metrics(request: Request) -> Response:
+    """Expose Prometheus metrics (admin-only to prevent public scrape exposure)."""
+    redis_client = getattr(request.app.state, "redis_client", None)
+    await refresh_stream_lag_metrics(redis_client)
     return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)

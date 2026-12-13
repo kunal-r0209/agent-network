@@ -89,7 +89,12 @@ async def test_diwali_scenario_end_to_end_with_inprocess_receiver(
     redis_client: aioredis.Redis,
     tmp_path: Path,
 ) -> None:
-    await redis_client.delete(POSTS_NEW_STREAM, NOTIF_DUE_STREAM, NOTIF_DLQ_STREAM)
+    await redis_client.delete(
+        POSTS_NEW_STREAM,
+        NOTIF_DUE_STREAM,
+        NOTIF_DLQ_STREAM,
+        COMMENTS_MODERATE_STREAM,
+    )
     enc_key = Fernet.generate_key().decode()
     admin_key = "test-admin-secret-key"
 

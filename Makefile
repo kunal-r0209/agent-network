@@ -22,7 +22,7 @@ demo:
 	bash scripts/demo.sh
 
 loadtest:
-	@echo "loadtest: not implemented until Phase 10" >&2 && exit 1
+	python -m scripts.loadtest
 
 lint:
 	ruff check .

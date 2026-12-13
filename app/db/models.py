@@ -248,6 +248,7 @@ class AgentInterest(Base):
     )
 
     __table_args__ = (
+        CheckConstraint("affinity >= 0.8 AND affinity <= 1.15", name="affinity_range"),
         Index("agent_interests_agent", "agent_id"),
         Index(
             "agent_interests_hnsw",
@@ -369,6 +370,10 @@ class Post(Base):
         nullable=True,
     )
     retracted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    stage_latencies_ms: Mapped[dict[str, float] | None] = mapped_column(
+        postgresql.JSONB,
+        nullable=True,
+    )
 
     __table_args__ = (
         CheckConstraint("length(content) <= 4000", name="content_length"),
@@ -489,6 +494,12 @@ class RoutingDecision(Base):
         default="normal",
         server_default=sa.text("'normal'"),
     )
+    is_exploration: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=sa.text("false"),
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -563,6 +574,18 @@ class Notification(Base):
     )
     feedback_relevant: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     feedback_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    is_exploration: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=sa.text("false"),
+    )
+    feedback_trust_applied: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=sa.text("false"),
+    )
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

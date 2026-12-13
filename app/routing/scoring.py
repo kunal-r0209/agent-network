@@ -28,6 +28,7 @@ class ScoredCandidate:
     decision: RoutingDecisionType
     reason: str
     route_mode: RouteMode
+    is_exploration: bool = False
 
 
 def compute_trust_multiplier(author_trust_score: float) -> float:

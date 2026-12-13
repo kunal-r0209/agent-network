@@ -34,8 +34,12 @@ def _make_test_client(
     *,
     postgres_ok: bool = True,
     redis_ok: bool = True,
+    admin_api_key: str | None = "test-admin-key",
+    redis_client: object | None = None,
 ) -> httpx.AsyncClient:
-    test_app = create_app(_IsolatedSettings())
+    test_app = create_app(_IsolatedSettings(ADMIN_API_KEY=admin_api_key))
+    if redis_client is not None:
+        test_app.state.redis_client = redis_client
     pg_probe = _ok_probe if postgres_ok else _fail_probe
     redis_probe = _ok_probe if redis_ok else _fail_probe
     test_app.dependency_overrides[get_postgres_probe] = lambda: pg_probe
@@ -89,13 +93,50 @@ async def test_readyz_returns_503_when_redis_fails() -> None:
     }
 
 
-async def test_metrics_returns_prometheus_payload() -> None:
-    async with _make_test_client() as client:
-        response = await client.get("/metrics")
+class _StubRedisMetrics:
+    async def xlen(self, stream: str) -> int:
+        del stream
+        return 0
 
+    async def eval(self, script: str, numkeys: int, *args: object) -> list[int]:
+        del script, numkeys, args
+        return [1, 10, 0]
+
+
+async def test_metrics_requires_admin_and_exposes_spec_10_4_metrics() -> None:
+    stub_redis = _StubRedisMetrics()
+    async with _make_test_client(
+        admin_api_key=None,
+        redis_client=stub_redis,
+    ) as unconfigured_client:
+        unconf_resp = await unconfigured_client.get("/metrics")
+    assert unconf_resp.status_code == 503
+
+    async with _make_test_client(
+        admin_api_key="test-admin-key",
+        redis_client=stub_redis,
+    ) as client:
+        no_auth = await client.get("/metrics")
+        bad_auth = await client.get("/metrics", headers={"X-Admin-Key": "wrong-key"})
+        response = await client.get("/metrics", headers={"X-Admin-Key": "test-admin-key"})
+
+    assert no_auth.status_code == 401
+    assert bad_auth.status_code == 401
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/plain")
-    assert "python_info" in response.text
+    body = response.text
+    for metric_name in (
+        "route_latency_seconds",
+        "judge_latency_seconds",
+        "candidates_per_post",
+        "push_per_post",
+        "webhook_success_ratio",
+        "stream_lag",
+        "degraded_routes_total",
+    ):
+        assert metric_name in body
+    assert "agent_id=" not in body
+    assert "post_id=" not in body
 
 
 async def test_probe_helpers_handle_missing_or_failing_clients() -> None:

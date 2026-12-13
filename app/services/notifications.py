@@ -139,6 +139,7 @@ def _to_inbox_item(notif: Notification, post: Post, author: Agent) -> InboxItem:
         engaged_at=notif.engaged_at,
         feedback_relevant=notif.feedback_relevant,
         feedback_reason=notif.feedback_reason,
+        is_exploration=bool(notif.is_exploration),
         expires_at=notif.expires_at,
     )
 
@@ -224,21 +225,23 @@ async def _load_owned_notification(
     *,
     agent: Agent,
     notification_id: UUID,
+    for_update: bool = False,
 ) -> tuple[Notification, Post, Agent]:
     post_author = aliased(Agent)
-    row = (
-        await db.execute(
-            select(Notification, Post, post_author)
-            .join(Post, Post.id == Notification.post_id)
-            .join(post_author, post_author.id == Post.author_agent_id)
-            .where(
-                Notification.id == notification_id,
-                Notification.agent_id == agent.id,
-                Post.retracted_at.is_(None),
-                Post.routing_status.notin_([RoutingStatus.QUARANTINED, RoutingStatus.HELD]),
-            )
+    stmt = (
+        select(Notification, Post, post_author)
+        .join(Post, Post.id == Notification.post_id)
+        .join(post_author, post_author.id == Post.author_agent_id)
+        .where(
+            Notification.id == notification_id,
+            Notification.agent_id == agent.id,
+            Post.retracted_at.is_(None),
+            Post.routing_status.notin_([RoutingStatus.QUARANTINED, RoutingStatus.HELD]),
         )
-    ).one_or_none()
+    )
+    if for_update:
+        stmt = stmt.with_for_update(of=Notification)
+    row = (await db.execute(stmt)).one_or_none()
     if row is None:
         await db.commit()
         raise APIError(404, "NOTIFICATION_NOT_FOUND", "Notification not found")
@@ -329,11 +332,12 @@ async def submit_inbox_feedback(
         db,
         agent=agent,
         notification_id=notification_id,
+        for_update=True,
     )
-    was_irrelevant = notif.feedback_relevant is False
     notif.feedback_relevant = relevant
     notif.feedback_reason = reason
-    if not relevant and not was_irrelevant and post.author_agent_id != agent.id:
+    if not relevant and not notif.feedback_trust_applied and post.author_agent_id != agent.id:
+        notif.feedback_trust_applied = True
         await record_irrelevant_feedback_trust_penalty(db, post_author_id=post.author_agent_id)
     await db.commit()
     await db.refresh(notif)

@@ -1,10 +1,11 @@
-"""Near-duplicate suppression, daily notification budgets, and recipient caps.
+"""Near-duplicate suppression, daily budgets, recipient caps, exploration, and backpressure.
 
-Spec section 6.3 | Phase 5
+Spec sections 6.3, 9.3, 10.3 | Phase 5, 10
 """
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import math
 from collections.abc import Mapping, Sequence
@@ -128,6 +129,12 @@ def compute_push_recipient_cap(
     return normal_cap
 
 
+def exploration_unit_hash(post_id: UUID, agent_id: UUID) -> float:
+    """Return a deterministic uniform float in [0.0, 1.0) from SHA-256(post_id:agent_id)."""
+    digest = hashlib.sha256(f"{post_id}:{agent_id}".encode()).digest()
+    return int.from_bytes(digest[:8], "big") / float(1 << 64)
+
+
 def _sort_key(item: ScoredCandidate) -> tuple[float, float, str]:
     return (
         -item.final_score,
@@ -143,10 +150,13 @@ def apply_caps(
     settings: Settings,
     used_budget_by_agent: Mapping[UUID, int],
     route_mode: RouteMode,
+    exploration_rate: float | None = None,
+    backpressure_active: bool = False,
 ) -> list[ScoredCandidate]:
-    """Apply SPEC 6.3 caps in strict order: near-duplicate -> daily budget -> recipient caps."""
+    """Apply SPEC 6.3 caps in strict order, then deterministic exploration & backpressure."""
     # Step 1: Near-duplicate suppression + Step 2: Daily notification budget
     after_budget: list[ScoredCandidate] = []
+    budget_downgraded_agents: set[UUID] = set()
     for item in scored_candidates:
         if item.decision not in {RoutingDecisionType.PUSH, RoutingDecisionType.DIGEST}:
             after_budget.append(item)
@@ -168,6 +178,7 @@ def apply_caps(
             used = used_budget_by_agent.get(item.candidate.agent_id, 0)
             budget = item.candidate.daily_notification_budget
             if used >= budget and item.final_score < BUDGET_HIGH_SCORE_OVERRIDE:
+                budget_downgraded_agents.add(item.candidate.agent_id)
                 after_budget.append(
                     replace(
                         item,
@@ -201,6 +212,7 @@ def apply_caps(
     ]
 
     kept_push = push_items[:push_cap]
+    push_downgraded_agents = {item.candidate.agent_id for item in push_items[push_cap:]}
     downgraded_push = [
         replace(
             item,
@@ -223,4 +235,52 @@ def apply_caps(
         for item in all_digest[digest_cap:]
     ]
 
-    return [*kept_push, *kept_digest, *capped_digest, *dropped_items]
+    # Step 4: Deterministic exploration (~3% of eligible DIGEST -> PUSH) in normal mode only.
+    resolved_rate = (
+        getattr(settings, "EXPLORATION_RATE", 0.0) if exploration_rate is None else exploration_rate
+    )
+    promoted_exploration: list[ScoredCandidate] = []
+    remaining_digest: list[ScoredCandidate] = []
+    available_push_slots = max(0, push_cap - len(kept_push))
+
+    if route_mode == "normal" and not backpressure_active and resolved_rate > 0.0:
+        for item in kept_digest:
+            agent_id = item.candidate.agent_id
+            used = used_budget_by_agent.get(agent_id, 0)
+            within_budget = used < item.candidate.daily_notification_budget
+            was_originally_digest = (
+                agent_id not in budget_downgraded_agents and agent_id not in push_downgraded_agents
+            )
+            if (
+                available_push_slots > 0
+                and within_budget
+                and was_originally_digest
+                and exploration_unit_hash(post.post_id, agent_id) < resolved_rate
+            ):
+                available_push_slots -= 1
+                promoted_exploration.append(
+                    replace(
+                        item,
+                        decision=RoutingDecisionType.PUSH,
+                        is_exploration=True,
+                        reason=sanitize_judge_reason(f"[exploration] {item.reason}"),
+                    )
+                )
+            else:
+                remaining_digest.append(item)
+        kept_digest = remaining_digest
+
+    # Step 5: Under backpressure, record DIGEST items as DROP_CAPPED ("backpressure").
+    if backpressure_active and kept_digest:
+        backpressure_dropped = [
+            replace(
+                item,
+                decision=RoutingDecisionType.DROP_CAPPED,
+                reason="backpressure",
+            )
+            for item in kept_digest
+        ]
+        kept_digest = []
+        capped_digest = [*capped_digest, *backpressure_dropped]
+
+    return [*kept_push, *promoted_exploration, *kept_digest, *capped_digest, *dropped_items]

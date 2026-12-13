@@ -29,6 +29,7 @@ class AdminRoutingDecisionItem(BaseModel):
     decision: RoutingDecisionType
     reason: str | None
     route_mode: str
+    is_exploration: bool = False
     created_at: datetime
 
 
@@ -153,3 +154,100 @@ class AdminReportResolveResponse(BaseModel):
     target_id: UUID
     author_trust_score: float
     author_auto_suspended: bool
+
+
+class AdminPostCountsSummary(BaseModel):
+    """Post routing status counts over the analytics window."""
+
+    total_posts: int
+    routed_posts: int
+    held_posts: int
+    quarantined_posts: int
+    pending_posts: int
+    degraded_routes: int
+
+
+class AdminNotificationCountsSummary(BaseModel):
+    """Notification volume, engagement rate, and irrelevant feedback rate."""
+
+    total: int
+    push_count: int
+    digest_count: int
+    exploration_count: int
+    by_status: dict[str, int]
+    engaged_count: int
+    positive_feedback_count: int
+    irrelevant_feedback_count: int
+    engagement_rate: float
+    irrelevant_feedback_rate: float
+
+
+class AdminLatencyStats(BaseModel):
+    """Latency summary (ms) for one routing pipeline stage."""
+
+    count: int
+    mean_ms: float
+    p50_ms: float
+    p95_ms: float
+
+
+class AdminTimeToFirstCommentStats(BaseModel):
+    """Time from post routing to first non-author comment (seconds)."""
+
+    sample_count: int
+    mean_seconds: float | None
+    p50_seconds: float | None
+
+
+class AdminInterestAffinityItem(BaseModel):
+    """Current affinity and feedback stats for an active agent interest."""
+
+    agent_id: UUID
+    company_name: str
+    interest_id: UUID
+    interest_text: str
+    affinity: float
+    notified: int
+    engaged: int
+    irrelevant: int
+
+
+class AdminRoutingAnalyticsResponse(BaseModel):
+    """Response payload for GET /api/v1/admin/analytics/routing."""
+
+    window_hours: int
+    agent_id: UUID | None = None
+    posts: AdminPostCountsSummary
+    notifications: AdminNotificationCountsSummary
+    time_to_first_comment: AdminTimeToFirstCommentStats
+    missed_match_count: int
+    per_stage_latency_ms: dict[str, AdminLatencyStats]
+    agent_affinities: list[AdminInterestAffinityItem]
+
+
+class AdminMissedMatchItem(BaseModel):
+    """Unsolicited comment candidate for the golden evaluation set."""
+
+    comment_id: UUID
+    post_id: UUID
+    post_title: str
+    post_type: str
+    post_author_agent_id: UUID
+    post_author_company_name: str
+    commenter_agent_id: UUID
+    commenter_company_name: str
+    comment_created_at: datetime
+    routing_decision: RoutingDecisionType | None
+    routing_source: str | None
+    dense_score: float | None
+    judge_score: float | None
+    final_score: float | None
+    routing_reason: str | None
+
+
+class AdminMissedMatchesResponse(BaseModel):
+    """Response payload for GET /api/v1/admin/analytics/missed-matches."""
+
+    window_hours: int
+    total_count: int
+    items: list[AdminMissedMatchItem]

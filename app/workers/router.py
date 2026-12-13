@@ -16,6 +16,7 @@ from typing import Any, Protocol, cast
 from uuid import UUID
 
 import redis.asyncio as aioredis
+import structlog
 from redis.exceptions import ResponseError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -129,6 +130,20 @@ def _decode_str(raw: Any) -> str:
     return str(raw)
 
 
+def _bind_stream_context(raw_fields: dict[Any, Any]) -> None:
+    decoded = {_decode_str(k): _decode_str(v).strip() for k, v in raw_fields.items()}
+    ctx: dict[str, str] = {}
+    if decoded.get("correlation_id"):
+        ctx["correlation_id"] = decoded["correlation_id"]
+    if decoded.get("post_id"):
+        ctx["post_id"] = decoded["post_id"]
+    if decoded.get("comment_id"):
+        ctx["comment_id"] = decoded["comment_id"]
+    structlog.contextvars.clear_contextvars()
+    if ctx:
+        structlog.contextvars.bind_contextvars(**ctx)
+
+
 def _extract_post_id(raw_fields: dict[Any, Any]) -> UUID:
     for key, val in raw_fields.items():
         if _decode_str(key) == "post_id":
@@ -220,62 +235,66 @@ async def process_router_batch(
 
     for msg_id, fields in messages:
         processed += 1
-        attempts = await _get_delivery_count(
-            redis_client,
-            stream=stream,
-            group=group,
-            msg_id=msg_id,
-        )
-        if attempts > max_delivery_attempts:
-            logger.error(
-                "router_poison_message_acked",
+        _bind_stream_context(fields)
+        try:
+            attempts = await _get_delivery_count(
+                redis_client,
                 stream=stream,
                 group=group,
                 msg_id=msg_id,
-                attempts=attempts,
-                max_delivery_attempts=max_delivery_attempts,
-                reason="exceeded_max_delivery_attempts_before_exec",
             )
-            await _ack_message(redis_client, stream=stream, group=group, msg_id=msg_id)
-            acked += 1
-            poisoned += 1
-            continue
-
-        post_id_str: str | None = None
-        try:
-            post_id = _extract_post_id(fields)
-            post_id_str = str(post_id)
-            await route_fn(post_id)
-        except Exception as exc:
-            failed += 1
-            if attempts >= max_delivery_attempts:
+            if attempts > max_delivery_attempts:
                 logger.error(
                     "router_poison_message_acked",
                     stream=stream,
                     group=group,
                     msg_id=msg_id,
-                    post_id=post_id_str,
                     attempts=attempts,
                     max_delivery_attempts=max_delivery_attempts,
-                    error=str(exc),
+                    reason="exceeded_max_delivery_attempts_before_exec",
                 )
                 await _ack_message(redis_client, stream=stream, group=group, msg_id=msg_id)
                 acked += 1
                 poisoned += 1
+                continue
+
+            post_id_str: str | None = None
+            try:
+                post_id = _extract_post_id(fields)
+                post_id_str = str(post_id)
+                await route_fn(post_id)
+            except Exception as exc:
+                failed += 1
+                if attempts >= max_delivery_attempts:
+                    logger.error(
+                        "router_poison_message_acked",
+                        stream=stream,
+                        group=group,
+                        msg_id=msg_id,
+                        post_id=post_id_str,
+                        attempts=attempts,
+                        max_delivery_attempts=max_delivery_attempts,
+                        error=str(exc),
+                    )
+                    await _ack_message(redis_client, stream=stream, group=group, msg_id=msg_id)
+                    acked += 1
+                    poisoned += 1
+                else:
+                    logger.warning(
+                        "router_message_delivery_failed",
+                        stream=stream,
+                        group=group,
+                        msg_id=msg_id,
+                        post_id=post_id_str,
+                        attempts=attempts,
+                        max_delivery_attempts=max_delivery_attempts,
+                        error=str(exc),
+                    )
             else:
-                logger.warning(
-                    "router_message_delivery_failed",
-                    stream=stream,
-                    group=group,
-                    msg_id=msg_id,
-                    post_id=post_id_str,
-                    attempts=attempts,
-                    max_delivery_attempts=max_delivery_attempts,
-                    error=str(exc),
-                )
-        else:
-            await _ack_message(redis_client, stream=stream, group=group, msg_id=msg_id)
-            acked += 1
+                await _ack_message(redis_client, stream=stream, group=group, msg_id=msg_id)
+                acked += 1
+        finally:
+            structlog.contextvars.clear_contextvars()
 
     return RouterBatchStats(
         processed=processed,
@@ -348,47 +367,51 @@ async def process_comment_moderation_batch(
 
     for msg_id, fields in messages:
         processed += 1
-        attempts = await _get_delivery_count(
-            redis_client,
-            stream=stream,
-            group=group,
-            msg_id=msg_id,
-        )
-        if attempts > max_delivery_attempts:
-            await _ack_message(redis_client, stream=stream, group=group, msg_id=msg_id)
-            acked += 1
-            poisoned += 1
-            continue
-
+        _bind_stream_context(fields)
         try:
-            comment_id = _extract_comment_id(fields)
-            await moderate_fn(comment_id)
-        except Exception as exc:
-            failed += 1
-            if attempts >= max_delivery_attempts:
-                logger.error(
-                    "comment_moderation_poison_acked",
-                    stream=stream,
-                    group=group,
-                    msg_id=msg_id,
-                    attempts=attempts,
-                    error=str(exc),
-                )
+            attempts = await _get_delivery_count(
+                redis_client,
+                stream=stream,
+                group=group,
+                msg_id=msg_id,
+            )
+            if attempts > max_delivery_attempts:
                 await _ack_message(redis_client, stream=stream, group=group, msg_id=msg_id)
                 acked += 1
                 poisoned += 1
+                continue
+
+            try:
+                comment_id = _extract_comment_id(fields)
+                await moderate_fn(comment_id)
+            except Exception as exc:
+                failed += 1
+                if attempts >= max_delivery_attempts:
+                    logger.error(
+                        "comment_moderation_poison_acked",
+                        stream=stream,
+                        group=group,
+                        msg_id=msg_id,
+                        attempts=attempts,
+                        error=str(exc),
+                    )
+                    await _ack_message(redis_client, stream=stream, group=group, msg_id=msg_id)
+                    acked += 1
+                    poisoned += 1
+                else:
+                    logger.warning(
+                        "comment_moderation_delivery_failed",
+                        stream=stream,
+                        group=group,
+                        msg_id=msg_id,
+                        attempts=attempts,
+                        error=str(exc),
+                    )
             else:
-                logger.warning(
-                    "comment_moderation_delivery_failed",
-                    stream=stream,
-                    group=group,
-                    msg_id=msg_id,
-                    attempts=attempts,
-                    error=str(exc),
-                )
-        else:
-            await _ack_message(redis_client, stream=stream, group=group, msg_id=msg_id)
-            acked += 1
+                await _ack_message(redis_client, stream=stream, group=group, msg_id=msg_id)
+                acked += 1
+        finally:
+            structlog.contextvars.clear_contextvars()
 
     return RouterBatchStats(
         processed=processed,
@@ -482,7 +505,11 @@ async def run_router_worker(
             llm_client = get_llm_client(resolved_settings)
         except Exception as exc:
             logger.warning("router_llm_init_failed_degraded_ready", error=str(exc))
-    judge = get_judge(resolved_settings, llm_client=llm_client)
+    judge = get_judge(
+        resolved_settings,
+        llm_client=llm_client,
+        redis_client=cast(RedisCacheClient, redis_client),
+    )
     moderation_classifier = get_moderation_classifier(resolved_settings, llm_client=llm_client)
 
     route_fn = build_route_fn(

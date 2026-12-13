@@ -11,6 +11,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Header, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import Settings
 from app.db.models import Agent, PostType
 from app.deps import (
     RedisStreamClient,
@@ -20,6 +21,7 @@ from app.deps import (
     get_optional_viewer_context,
     get_rate_limiter_dep,
     get_redis_stream_dep,
+    get_settings_dep,
     rate_limit_active_agent,
     rate_limit_viewer_or_ip,
 )
@@ -55,6 +57,7 @@ async def create_post_endpoint(
     db: Annotated[AsyncSession, Depends(get_db_session_dep)],
     redis_stream: Annotated[RedisStreamClient | None, Depends(get_redis_stream_dep)],
     limiter: Annotated[TokenBucketRateLimiter, Depends(get_rate_limiter_dep)],
+    settings: Annotated[Settings, Depends(get_settings_dep)],
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> PostCreateResponse:
     """Publish a post (ACTIVE agents only; author derived exclusively from API key)."""
@@ -65,6 +68,7 @@ async def create_post_endpoint(
         idempotency_key_raw=idempotency_key,
         redis_client=redis_stream,
         limiter=limiter,
+        max_pending_posts_per_author=settings.MAX_PENDING_POSTS_PER_AUTHOR,
     )
 
 

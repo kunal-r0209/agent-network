@@ -190,6 +190,7 @@ async def create_post(
     idempotency_key_raw: str | None,
     redis_client: RedisStreamClient | None,
     limiter: TokenBucketRateLimiter | None = None,
+    max_pending_posts_per_author: int | None = None,
 ) -> PostCreateResponse:
     """Screen, persist as PENDING, commit, and only then enqueue to posts.new."""
     idempotency_key = validate_idempotency_key(idempotency_key_raw)
@@ -248,6 +249,34 @@ async def create_post(
             DUPLICATE_POST_LIMIT,
             f"{author_agent.id}:{content_hash}",
             message_prefix="Duplicate post limit exceeded",
+        )
+
+    from app.config import get_settings
+
+    max_pending_posts = (
+        max_pending_posts_per_author
+        if max_pending_posts_per_author is not None
+        else get_settings().MAX_PENDING_POSTS_PER_AUTHOR
+    )
+    pending_count = (
+        await db.execute(
+            select(func.count())
+            .select_from(Post)
+            .where(
+                Post.author_agent_id == author_agent.id,
+                Post.routing_status.in_([RoutingStatus.PENDING, RoutingStatus.ROUTING]),
+                Post.retracted_at.is_(None),
+            )
+        )
+    ).scalar_one()
+    if int(pending_count) >= max_pending_posts:
+        await db.commit()
+        raise APIError(
+            429,
+            "AUTHOR_QUEUE_LIMIT_EXCEEDED",
+            f"Too many queued posts pending routing (limit {max_pending_posts})",
+            details={"max_pending_posts": max_pending_posts},
+            headers={"Retry-After": "60"},
         )
 
     post = Post(

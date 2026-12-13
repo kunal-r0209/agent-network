@@ -43,6 +43,7 @@ class InboxItem(BaseModel):
     engaged_at: datetime | None = None
     feedback_relevant: bool | None = None
     feedback_reason: str | None = None
+    is_exploration: bool = False
     expires_at: datetime
 
 
